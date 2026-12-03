@@ -18,6 +18,7 @@ type AndroidBridge = {
   search(query: string, request: number, musicOnly: boolean): void;
   radio(id: string, request: number, musicOnly: boolean): void;
   importPlaylist(id: string): void;
+  spotifyPlaylist?(id: string, request: number): void;
   metadata(id: string): string | Promise<string>;
   download(id: string, title: string, artist: string, thumb: string): void;
   deleteDownload(id: string): void;
@@ -49,6 +50,7 @@ export const isDesktop = Boolean(desktopAPI);
 export const isAndroidNative = Boolean(androidBridge) && !isDesktop;
 export const isIOS = Boolean(iosBridge);
 export const isNative = Boolean(androidBridge) || isIOS;
+export const canImportSpotify = isDesktop || Boolean(androidBridge?.spotifyPlaylist) || (!isNative && import.meta.env.DEV);
 
 if (isAndroidNative) document.documentElement.classList.add('android-app');
 if (isDesktop) document.documentElement.classList.add('desktop-app');
@@ -144,6 +146,46 @@ export function onNativeEvent<T>(name: string, handler: (detail: T) => void): ()
   const listener = (event: Event) => handler((event as CustomEvent<T>).detail);
   window.addEventListener(name, listener);
   return () => window.removeEventListener(name, listener);
+}
+
+// Import requests use negative IDs so their results cannot replace an open search.
+let importRequest = 0;
+function importReply<T>(event: string, send: (request: number) => void) {
+  const request = --importRequest;
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = onNativeEvent<T & { request: number }>(event, value => {
+      if (value.request !== request) return;
+      clearTimeout(timeout);
+      cleanup();
+      resolve(value);
+    });
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error('Playlist import request timed out.'));
+    }, 25000);
+    try { send(request); }
+    catch (error) { clearTimeout(timeout); cleanup(); reject(error); }
+  });
+}
+
+export async function spotifyPlaylistHtml(id: string): Promise<string> {
+  if (desktopAPI) return desktopAPI.invoke('spotifyPlaylist', { id });
+  if (androidBridge?.spotifyPlaylist) {
+    const { html } = await importReply<{ html: string | null }>('spotitube-spotify', request => androidBridge.spotifyPlaylist!(id, request));
+    if (html) return html;
+  } else if (import.meta.env.DEV && !isNative) {
+    const response = await fetch('/api/spotify-playlist?id=' + encodeURIComponent(id));
+    if (response.ok) return response.text();
+  }
+  throw new Error('Could not open the Spotify playlist. Check that it is public.');
+}
+
+export async function searchImportTrack(query: string): Promise<Video[]> {
+  if (desktopAPI) return desktopAPI.invoke('search', { query, musicOnly: false });
+  if (!isNative) return webSearch(query);
+  const { videos } = await importReply<SearchEvent>('spotitube-search', request => nativeSearch(query, request, false));
+  if (!videos) throw new Error('YouTube search failed.');
+  return videos;
 }
 
 /* ---------- iOS request/response plumbing ---------- */

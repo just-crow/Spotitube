@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 const methods = new Set(['bootstrap', 'resolve', 'cancelPreload', 'metadata', 'search', 'radio', 'playlist', 'artist', 'download', 'deleteDownload', 'cancelDownload', 'retryDownload', 'checkUpdates', 'updateState', 'installUpdate']);
+methods.add('spotifyPlaylist');
 contextBridge.exposeInMainWorld('SpotitubeDesktop', {
   invoke: (method, args = {}) => {
     if (!methods.has(method)) return Promise.reject(new Error('Unsupported operation.'));

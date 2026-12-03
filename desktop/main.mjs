@@ -57,6 +57,12 @@ if (locked) app.whenReady().then(async () => {
       case 'search': return catalog.search(args.query, args.musicOnly !== false);
       case 'radio': { const seed = await catalog.metadata(args.id); return (await catalog.search(seed.author_name + ' songs', args.musicOnly !== false)).filter(v => v.id !== args.id); }
       case 'playlist': return catalog.playlist(args.id);
+      case 'spotifyPlaylist': {
+        if (typeof args.id !== 'string' || !/^[A-Za-z0-9]{22}$/.test(args.id)) throw new Error('Invalid Spotify playlist.');
+        const response = await net.fetch('https://open.spotify.com/embed/playlist/' + args.id, { signal: AbortSignal.timeout(15000), redirect: 'error' });
+        if (!response.ok) throw new Error('Could not open the Spotify playlist. Check that it is public.');
+        return response.text();
+      }
       case 'artist': return catalog.artist(args.url);
       case 'download': downloads.enqueue(args); return true;
       case 'deleteDownload': downloads.remove(args.id); return true;

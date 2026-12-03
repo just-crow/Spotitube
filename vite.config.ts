@@ -23,6 +23,14 @@ export default defineConfig(({mode})=>{
  const redirect=(target:string)=>{res.writeHead(302,{Location:target});res.end()};
  const json=(status:number,value:unknown)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value))};
  try{
+ if(url.pathname==='/api/spotify-playlist'){
+   const id=url.searchParams.get('id');
+   if(req.method!=='GET'||!id||!/^[A-Za-z0-9]{22}$/.test(id))return json(400,{error:'Invalid Spotify playlist.'});
+   const response=await fetch('https://open.spotify.com/embed/playlist/'+id,{signal:AbortSignal.timeout(15000),redirect:'error'});
+   if(!response.ok)return json(502,{error:'Spotify playlist unavailable.'});
+   res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'});
+   return res.end(await response.text());
+ }
  if(url.pathname==='/api/search'){
  const q=url.searchParams.get('q')?.trim();
  if(!q||q.length>120)return json(400,{error:'Enter a search query.'});

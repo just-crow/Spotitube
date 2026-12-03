@@ -619,6 +619,40 @@ public final class MainActivity extends Activity {
                 });
             });
         }
+        @JavascriptInterface public void spotifyPlaylist(String id, int request) {
+            if (!id.matches("[A-Za-z0-9]{22}")) return;
+            worker.execute(() -> {
+                String result = null;
+                HttpURLConnection connection = null;
+                try {
+                    connection = (HttpURLConnection) new URL("https://open.spotify.com/embed/playlist/" + id).openConnection();
+                    connection.setInstanceFollowRedirects(false);
+                    connection.setConnectTimeout(10000);
+                    connection.setReadTimeout(10000);
+                    if (connection.getResponseCode() == 200) {
+                        try (InputStream input = connection.getInputStream();
+                             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+                            byte[] buffer = new byte[8192];
+                            int count;
+                            while ((count = input.read(buffer)) != -1) {
+                                if (output.size() + count > 4 * 1024 * 1024) throw new java.io.IOException("Playlist response too large");
+                                output.write(buffer, 0, count);
+                            }
+                            result = output.toString("UTF-8");
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (connection != null) connection.disconnect();
+                }
+                String payload = result == null ? "null" : JSONObject.quote(result).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) web.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('spotitube-spotify',{detail:{request:"
+                            + request + ",html:" + payload + "}}))", null);
+                });
+            });
+        }
         @JavascriptInterface public void importPlaylist(String id) {
             if (!id.matches("[A-Za-z0-9_-]{1,128}")) return;
             worker.execute(() -> {

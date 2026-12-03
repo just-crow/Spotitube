@@ -2,6 +2,8 @@ import { nativeAppVersion } from './lib/platform';
 import { nativeCheckUpdates } from './lib/platform';
 import { isDesktop } from './lib/platform';
 import { DesktopUpdates } from './components/DesktopUpdates';
+import { canImportSpotify, searchImportTrack, spotifyPlaylistHtml } from './lib/platform';
+import { matchSpotifyPlaylist, readSpotifyPlaylist, spotifyPlaylistId } from './lib/spotify';
 import { nativeDownloadQueue, nativeCancelDownload, nativeRetryDownload, type DownloadJob } from './lib/platform';
 import React, { useEffect, useRef, useState } from 'react';
 import type { Entry, Playlist, PlaylistRef, Video } from './types';
@@ -948,6 +950,40 @@ export default function App() {
   const [playlistUrl, setPlaylistUrl] = useState('');
   const [importStatus, setImportStatus] = useState('');
   const [importing, setImporting] = useState(false);
+  const [spotifyMissed, setSpotifyMissed] = useState<string[]>([]);
+
+  async function transferSpotify(id: string) {
+    if (importing) return;
+    setImporting(true);
+    setSpotifyMissed([]);
+    setImportStatus('Reading Spotify playlist…');
+    try {
+      const source = readSpotifyPlaylist(await spotifyPlaylistHtml(id), id);
+      if (!source.tracks.length) throw new Error('Spotify did not expose any songs for this playlist.');
+      const { videos: matched, missed, failures } = await matchSpotifyPlaylist(source.tracks, searchImportTrack,
+        done => setImportStatus(`Matching songs… ${done} of ${source.tracks.length}`));
+      setSpotifyMissed(missed);
+      if (!matched.length) throw new Error(failures === source.tracks.length
+        ? 'YouTube search could not complete. Try importing again.'
+        : 'No confident YouTube matches found. No playlist was created.');
+      save(items => {
+        const saved = new Map(items.map(video => [video.id, video]));
+        for (const video of matched) if (!saved.has(video.id)) saved.set(video.id, video);
+        return [...saved.values()];
+      });
+      setPlaylists(items => [...items, withPlaylistIds(
+        { id: uuid(), name: source.name, ids: [] }, matched.map(v => v.id), Date.now(),
+      )]);
+      setPlaylistUrl('');
+      const skipped = source.exposed - source.tracks.length;
+      setImportStatus(`Created ${source.name}. Matched ${matched.length} of ${source.tracks.length} songs Spotify made available.${skipped ? ` Skipped ${skipped} unsupported entries.` : ''}${failures ? ` ${failures} searches failed.` : ''}`);
+    } catch (error) {
+      setImportStatus(error instanceof SyntaxError ? 'Spotify returned an unreadable playlist.' :
+        error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : 'Could not transfer this playlist.');
+    } finally {
+      setImporting(false);
+    }
+  }
 
   useEffect(
     () =>
@@ -994,6 +1030,7 @@ export default function App() {
   function syncPlaylist(id: string) {
     if (importing) return;
     setImporting(true);
+    setSpotifyMissed([]);
     setImportStatus('Loading playlist…');
     nativeImportPlaylist(id);
   }
@@ -1007,11 +1044,15 @@ export default function App() {
 
   function importPlaylist(event: React.FormEvent) {
     event.preventDefault();
+    if (importing) return;
+    setSpotifyMissed([]);
+    const spotifyId = spotifyPlaylistId(playlistUrl);
+    if (spotifyId && canImportSpotify) { void transferSpotify(spotifyId); return; }
     try {
       const link = new URL(playlistUrl.trim());
       const id = link.searchParams.get('list');
       if (
-        link.protocol !== 'https:' ||
+        !isNative || link.protocol !== 'https:' ||
         !['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(
           link.hostname,
         ) ||
@@ -1021,7 +1062,9 @@ export default function App() {
         throw Error();
       syncPlaylist(id);
     } catch {
-      setImportStatus('Paste a YouTube link that includes a playlist.');
+      setImportStatus(canImportSpotify
+        ? (isNative ? 'Paste a playlist link from open.spotify.com or YouTube.' : 'Paste a playlist link from open.spotify.com.')
+        : 'Paste a YouTube link that includes a playlist.');
     }
   }
 
@@ -1361,11 +1404,11 @@ export default function App() {
               ))}
             </div>
           )}
-          {isNative && page === 'Library' && (
+          {(isNative || canImportSpotify) && page === 'Library' && (
             <form onSubmit={importPlaylist}>
               <input
-                aria-label="YouTube playlist link"
-                placeholder="Paste YouTube playlist link"
+                aria-label="Playlist link"
+                placeholder={!isNative ? 'Paste Spotify playlist link' : canImportSpotify ? 'Paste Spotify or YouTube playlist link' : 'Paste YouTube playlist link'}
                 value={playlistUrl}
                 onChange={(event) => setPlaylistUrl(event.target.value)}
               />
@@ -1436,8 +1479,14 @@ export default function App() {
               )}
             </div>
           )}
-          {isNative && (page === 'Library' || page === 'My playlist') && importStatus && (
+          {(isNative || canImportSpotify) && (page === 'Library' || page === 'My playlist') && importStatus && (
             <p role="status">{importStatus}</p>
+          )}
+          {page === 'Library' && spotifyMissed.length > 0 && (
+            <details>
+              <summary>Unmatched songs ({spotifyMissed.length})</summary>
+              <ul>{spotifyMissed.map((title, index) => <li key={index}>{title}</li>)}</ul>
+            </details>
           )}
           {isNative && page === 'Offline' && <section className="download-jobs">
             <h2>Downloading</h2>
