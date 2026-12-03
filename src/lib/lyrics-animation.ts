@@ -1,6 +1,11 @@
 /** Keep browser animations on the lyric timeline, including exact word boundaries. */
 export function syncLyricAnimation(animation: Animation, expected: number, duration: number,
   moving: boolean, reducedMotion: boolean): void {
+  if (expected <= 0) {
+    if (animation.playState !== 'paused') animation.pause();
+    if (animation.currentTime !== 0) animation.currentTime = 0;
+    return;
+  }
   if (expected >= duration) {
     if (animation.playState !== 'paused') animation.pause();
     if (animation.currentTime !== duration) animation.currentTime = duration;

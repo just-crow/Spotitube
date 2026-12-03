@@ -2,7 +2,7 @@ import { useLyricsClock } from '../hooks/useLyricsClock';
 import { syncLyricAnimation } from '../lib/lyrics-animation';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { chooseLyrics, searchLyricsMatches, type LyricsMatch } from '../lib/lyrics';
 import type { Video, LyricWord } from '../types';
 import type { LyricsState } from '../hooks/useLyrics';
@@ -31,7 +31,7 @@ const TimedWords = memo(function TimedWords({ words, active, read, offset }: {
         { duration: Math.max(25, (end - word.time) * 1000), fill: 'both', easing: 'linear' },
       );
       animation.pause();
-      animation.currentTime = (read() - offset - word.time) * 1000;
+      animation.currentTime = Math.max(0, (read() - offset - word.time) * 1000);
       return animation;
     });
     let frame = 0;
@@ -137,7 +137,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return () => resize.disconnect();
   }, [state, chosen, fullscreen, following]);
   const manualUntil = useRef(0);
-  useEffect(() => { setOffset(0); manualUntil.current = 0; }, [state]);
+  useEffect(() => { setOffset(0); manualUntil.current = 0; setFollowing(true); }, [video?.id]);
 
   const displayState: LyricsState = chosen ? { status: 'ready', lyrics: chosen.lyrics } : state;
   state = displayState;
@@ -154,28 +154,31 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return index;
   }, [lines, effective]);
 
-  useEffect(() => {
-    if (!following) return;
+  const lastScroll = useRef<{ revision: number; lines: typeof lines; fullscreen: boolean }>(undefined);
+  useLayoutEffect(() => {
+    if (!following) { lastScroll.current = undefined; return; }
     const container = listRef.current;
     if (container && active < 0) { container.scrollTop = 0; return; }
     const line = activeRef.current;
     if (!container || !line) return;
+    const previous = lastScroll.current;
+    const jump = !previous || previous.revision !== clock.revision ||
+      previous.lines !== lines || previous.fullscreen !== fullscreen;
+    lastScroll.current = { revision: clock.revision, lines, fullscreen };
     // Scroll only the lyric list, never the page around it.
     const top = line.offsetTop - container.clientHeight / 2 + line.clientHeight / 2;
-    container.scrollTo({ top: Math.max(0, top), behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-  }, [active, following, fullscreen, playerHeight]);
-  useEffect(() => {
-    if (following) return;
-    const timer = setTimeout(() => setFollowing(true), 5000);
-    return () => clearTimeout(timer);
-  }, [following, time]);
+    container.scrollTo({ top: Math.max(0, top), behavior: jump || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  }, [active, following, fullscreen, playerHeight, clock.revision, lines]);
   function browse() {
     setFollowing(false);
     manualUntil.current = Date.now();
   }
   useEffect(() => {
     const timer = setInterval(() => {
-      if (manualUntil.current && Date.now() - manualUntil.current >= 5000) setFollowing(true);
+      if (manualUntil.current && Date.now() - manualUntil.current >= 5000) {
+        manualUntil.current = 0;
+        setFollowing(true);
+      }
     }, 250);
     return () => clearInterval(timer);
   }, []);
@@ -299,9 +302,12 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
             role="button" tabIndex={0}
             aria-current={index === active ? 'true' : undefined}
             onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault(); onSeek(Math.max(0, line.time + offset));
+              event.preventDefault();
+              manualUntil.current = 0;
+              setFollowing(true);
+              onSeek(Math.max(0, line.time + offset));
             } }}
-            onClick={() => { manualUntil.current = 0; onSeek(Math.max(0, line.time + offset)); }}
+            onClick={() => { manualUntil.current = 0; setFollowing(true); onSeek(Math.max(0, line.time + offset)); }}
             title="Seek to this line"
           >
             {line.words?.length ? <TimedWords words={line.words} active={active >= 0 && line.time === lines[active].time}

@@ -221,8 +221,10 @@ function iosCall<T>(method: string, args: Record<string, unknown>): Promise<T> {
 /* ---------- shared event surface ---------- */
 
 let cachedState: NativeState | null = null;
+let cachedStateAt = 0;
 window.addEventListener('spotitube-state', ((event: CustomEvent<NativeState>) => {
   cachedState = event.detail ?? null;
+  cachedStateAt = performance.now();
 }) as EventListener);
 
 export function nativeState(): NativeState | null {
@@ -233,7 +235,7 @@ export function nativeState(): NativeState | null {
       return null;
     }
   }
-  return cachedState;
+  return cachedState && { ...cachedState, sampleAgeMs: (cachedState.sampleAgeMs ?? 0) + performance.now() - cachedStateAt };
 }
 
 export function onAppEvent<T>(name: string, handler: (detail: T) => void): () => void {

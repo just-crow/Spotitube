@@ -104,7 +104,6 @@ public final class MainActivity extends Activity {
     }
 
     private volatile String snapshot = "{}";
-    private volatile long snapshotAt;
     private int positionVersion;
     private String error = "";
     private volatile boolean resolving;
@@ -143,8 +142,8 @@ public final class MainActivity extends Activity {
                 }
                 state.put("version", BuildConfig.VERSION_NAME);
                 state.put("editableQueue", true);
+                state.put("sampledAt", android.os.SystemClock.elapsedRealtime());
                 snapshot = state.toString();
-                snapshotAt = android.os.SystemClock.elapsedRealtime();
             } catch (Exception ignored) {}
             handler.postDelayed(this, 100);
         }
@@ -679,8 +678,11 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface public String state() {
             try {
-                return new JSONObject(snapshot).put("sampleAgeMs",
-                    Math.max(0, android.os.SystemClock.elapsedRealtime() - snapshotAt)).toString();
+                JSONObject state = new JSONObject(snapshot);
+                long sampledAt = state.optLong("sampledAt");
+                state.remove("sampledAt");
+                return state.put("sampleAgeMs",
+                    Math.max(0, android.os.SystemClock.elapsedRealtime() - sampledAt)).toString();
             } catch (Exception ignored) { return snapshot; }
         }
         @JavascriptInterface public void control(String action, double value) {
@@ -812,7 +814,14 @@ public final class MainActivity extends Activity {
     }
 
     public boolean canShowUpdate() { return resumed && !isFinishing() && !isDestroyed() && !resolving && (controller == null || !controller.getPlayWhenReady()); }
-    @Override protected void onResume() { super.onResume(); resumed = true; updates.onStart(); }
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        handler.removeCallbacks(poll);
+        poll.run();
+        web.evaluateJavascript("window.dispatchEvent(new Event('spotitube-resume'))", null);
+        updates.onStart();
+    }
     @Override protected void onPause() { resumed = false; super.onPause(); }
     @Override public void onDestroy() {
         updates.close();
