@@ -674,6 +674,9 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface public String lyricsTimingStorage() { return LyricsTimingJobs.storage(MainActivity.this); }
         @JavascriptInterface public boolean removeLyricsTimingStorage(boolean model) { return LyricsTimingJobs.remove(MainActivity.this, model); }
+        @JavascriptInterface public boolean downloadLyricsModel() {
+            return LyricsTimingJobs.downloadModel(MainActivity.this);
+        }
         @JavascriptInterface public boolean lyricsModelInstalled() { return LyricsTimingJobs.installed(MainActivity.this); }
         @JavascriptInterface public boolean lyricsAudioDownloaded(String id) {
             return id.matches("[A-Za-z0-9_-]{11}") && OfflineStore.fileFor(MainActivity.this, id) != null;

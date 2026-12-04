@@ -54,13 +54,21 @@ internal object LyricsTimingJobs {
     @JvmStatic fun result(context: Context, id: String, lyrics: String): String =
         runCatching { AtomicFile(resultFile(context, id, lyrics)).readFully().decodeToString() }.getOrDefault("")
 
-    @JvmStatic @Synchronized
+    @JvmStatic fun downloadModel(context: Context): Boolean = startJob(context, null, "")
+
+    @JvmStatic
     fun start(context: Context, id: String, lyrics: String): Boolean {
-        if (running || !id.matches(Regex("[A-Za-z0-9_-]{11}")) || lyrics.length > 200_000) return false
+        if (!id.matches(Regex("[A-Za-z0-9_-]{11}")) || lyrics.length > 200_000) return false
+        return startJob(context, id, lyrics)
+    }
+
+    @Synchronized
+    private fun startJob(context: Context, id: String?, lyrics: String): Boolean {
+        if (running) return false
         running = true
         canceled = false
         val app = context.applicationContext
-        val request = resultFile(app, id, lyrics).name
+        val request = if (id == null) "model" else resultFile(app, id, lyrics).name
         fun report(stage: String, progress: Double = 0.0) {
             status = JSONObject().put("id", id).put("request", request).put("stage", stage).put("progress", progress).toString()
         }
@@ -75,15 +83,19 @@ internal object LyricsTimingJobs {
         executor.execute {
             var temporary: File? = null
             try {
+                val model = LyricsModelStore.install(app, { canceled }) {
+                    report("Downloading model", it.toDouble() / LyricsModelStore.SIZE)
+                }
+                if (id == null || canceled) {
+                    report(if (canceled) "Canceled" else "Model installed")
+                    return@execute
+                }
                 val lines = JSONArray(lyrics)
                 val memory = ActivityManager.MemoryInfo()
                 app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
                 if (memory.availMem < LyricsModelStore.SIZE * 2) {
                     report("Not enough free memory for the lyrics model")
                     return@execute
-                }
-                val model = LyricsModelStore.install(app, { canceled }) {
-                    report("Downloading model", it.toDouble() / LyricsModelStore.SIZE)
                 }
                 val audio = OfflineStore.fileFor(app, id) ?: File.createTempFile("lyrics-", ".audio", app.cacheDir).also {
                     temporary = it
@@ -122,8 +134,13 @@ internal object LyricsTimingJobs {
                     }
                 }
                 report(if (canceled) "Canceled" else "Completed")
-            } catch (_: Exception) {
-                report(if (canceled) "Canceled" else "Could not generate word timing")
+            } catch (failure: Exception) {
+                report(when {
+                    canceled -> "Canceled"
+                    failure.message == LyricsModelStore.NOT_ENOUGH_SPACE -> LyricsModelStore.NOT_ENOUGH_SPACE
+                    !installed(app) -> "Model download failed. Try again."
+                    else -> "Could not generate word timing"
+                })
             } catch (_: OutOfMemoryError) {
                 report("Not enough memory for word timing")
             } finally {

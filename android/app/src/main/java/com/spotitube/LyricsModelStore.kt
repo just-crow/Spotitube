@@ -10,6 +10,7 @@ import java.util.concurrent.CancellationException
 internal object LyricsModelStore {
     private const val REVISION = "259b06ee19af763597f91ae34f4760d325109938"
     private const val SHA256 = "31fc3e043343b95073f8eb71967c21a4d4d482bbb97b2200d3d9de9d9a96a186"
+    const val NOT_ENOUGH_SPACE = "Not enough space for the lyrics alignment model"
     const val SIZE = 1_262_352_580L
 
     fun installed(context: Context): File? =
@@ -21,9 +22,7 @@ internal object LyricsModelStore {
     fun install(context: Context, canceled: () -> Boolean, transferred: (Long) -> Unit): File {
         installed(context)?.let { return it }
         val target = target(context)
-        check(context.noBackupFilesDir.usableSpace >= SIZE + 32 * 1024 * 1024) {
-            "Not enough space for the lyrics alignment model"
-        }
+        check(context.noBackupFilesDir.usableSpace >= SIZE + 32 * 1024 * 1024) { NOT_ENOUGH_SPACE }
         val temporary = File(target.parentFile, target.name + ".part")
         val digest = MessageDigest.getInstance("SHA-256")
         val connection = URL("https://huggingface.co/toc3/mms-fa-onnx/resolve/" + REVISION + "/model.onnx")

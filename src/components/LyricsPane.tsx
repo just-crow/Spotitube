@@ -173,21 +173,25 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return () => window.clearInterval(timer);
   }, [video?.id, key]);
   const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
+  const [timingPrompt, setTimingPrompt] = useState<{ id: string; key: string; model: boolean; audio: boolean }>();
+  const prompt = timingPrompt && timingPrompt.id === video?.id && timingPrompt.key === key ? timingPrompt : undefined;
+  function startTiming(id: string) {
+    setTimingPrompt(undefined);
+    if (bridge?.startLyricsTiming?.(id, key)) setJob({ stage: 'Preparing', progress: 0 });
+    else setJob({ stage: 'Could not start word timing. Try again after the current job finishes.', progress: 0 });
+  }
   const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Waiting to resume analysis'].includes(job.stage);
   const timingControl = bridge?.startLyricsTiming && video && input.length > 0 &&
     !sourceLines.some(line => line.words?.length) && (
       <div className="lyrics-match-toggle">
         {generating ? <button onClick={() => bridge?.cancelLyricsTiming?.()}>Cancel word timing</button> :
           <button onClick={() => {
-            const model = bridge?.lyricsModelInstalled?.()
-              ? '' : 'The experimental model needs a 1.26 GB download and 1.30 GB of free space.';
-            const audio = bridge?.lyricsAudioDownloaded?.(video.id)
-              ? '' : 'Spotitube will fetch a temporary copy of the audio for analysis.';
-            if ((model || audio) && !window.confirm([model, audio, 'Start word timing?'].filter(Boolean).join(' '))) return;
-            if (bridge?.startLyricsTiming?.(video.id, key)) setJob({ stage: 'Preparing', progress: 0 });
-            else setJob({ stage: 'Could not start word timing', progress: 0 });
+            const model = !bridge?.lyricsModelInstalled?.();
+            const audio = !bridge?.lyricsAudioDownloaded?.(video.id);
+            if (model || audio) setTimingPrompt({ id: video.id, key, model, audio });
+            else startTiming(video.id);
           }}>{lines !== sourceLines ? 'Regenerate word timing' : 'Generate word timing'}</button>}
-        {job.stage && <span role="status">{job.stage}{job.progress > 0 ? ' Â· ' + Math.round(job.progress * 100) + '%' : ''}</span>}
+        {job.stage && <span role="status">{job.stage}{job.progress > 0 ? ' · ' + Math.round(job.progress * 100) + '%' : ''}</span>}
       </div>
     );
   const clock = useLyricsClock(time, playing, trackKey);
@@ -232,18 +236,26 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   }, []);
   const header = <div className="lyrics-heading">
     <div className="lyrics-toolbar">
-      <span className="lyrics-label"><span aria-hidden="true">â™«</span> Lyrics</span>
+      <span className="lyrics-label">Lyrics</span>
     <button className="lyrics-expand" onClick={() => {
       setFollowing(true);
       if (fullscreen) closeFullscreen();
       else setFullscreen(true);
     }}
       aria-label={fullscreen ? 'Close full screen lyrics' : 'Open full screen lyrics'}>
-      {fullscreen ? 'â†“ Close' : 'â›¶ Full screen'}
+      {fullscreen ? 'Close' : 'Full screen'}
     </button>
     </div>
     <div className="lyrics-track"><strong>{video?.title || 'Your next sing-along'}</strong><small>{video?.author_name}</small></div>
     {timingControl}
+    {prompt && <div className="lyrics-paste" role="group" aria-label="Start word timing">
+      {prompt.model && <small>The lyrics model is a 1.26 GB download and requires 1.30 GB of free space.</small>}
+      {prompt.audio && <small>Spotitube will fetch a temporary copy of the audio for analysis.</small>}
+      <button className="primary" onClick={() => startTiming(prompt.id)}>
+        {prompt.model ? 'Download model and generate' : 'Start word timing'}
+      </button>
+      <button className="secondary" onClick={() => setTimingPrompt(undefined)}>Cancel</button>
+    </div>}
     {video && <button type="button" className="lyrics-match-toggle" aria-expanded={pasting}
       onClick={() => {
         setPasteFor(pasting ? undefined : video.id);
@@ -266,7 +278,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
         onChange={event => setPasteText(event.target.value)} />
       <button type="submit" className="secondary" disabled={!/\p{L}/u.test(pasteText)}>Save lyrics</button>
     </form>}
-    <button className="lyrics-match-toggle" aria-expanded={searching} onClick={() => { setQuery(video?.title || ''); setPasteFor(undefined); setSearching(!searching); }}>{searching ? 'Close search' : 'Change lyrics match'}<span aria-hidden="true">{searching ? 'âˆ’' : '+'}</span></button>
+    <button className="lyrics-match-toggle" aria-expanded={searching} onClick={() => { setQuery(video?.title || ''); setPasteFor(undefined); setSearching(!searching); }}>{searching ? 'Close search' : 'Change lyrics match'}<span aria-hidden="true">{searching ? '−' : '+'}</span></button>
     {searching && <form onSubmit={async (event) => {
       event.preventDefault(); setSearchError('');
       matchRequest.current?.abort();
@@ -284,7 +296,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       {matches.map((match, index) => <button type="button" key={index} onClick={() => {
         if (video) chooseLyrics(video.id, match.lyrics);
         setChosen(match); setSearching(false); setOffset(0);
-      }}>{match.title} Â· {match.artist} Â· {Math.floor(match.duration / 60)}:{String(match.duration % 60).padStart(2, '0')} Â· {match.lyrics.synced.length ? 'Synced' : 'Unsynced'}</button>)}
+      }}>{match.title} · {match.artist} · {Math.floor(match.duration / 60)}:{String(match.duration % 60).padStart(2, '0')} · {match.lyrics.synced.length ? 'Synced' : 'Unsynced'}</button>)}
     </form>}
   </div>;
 
@@ -294,7 +306,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       <div className="lyrics-wrap now-playing-artwork">
         {header}
         <div className="now-playing-cover"><img src={video.thumbnail_url} alt={video.title} /></div>
-        <p role="status">{state.status === 'loading' ? 'Finding lyricsâ€¦' :
+        <p role="status">{state.status === 'loading' ? 'Finding lyrics…' :
           state.status === 'ready' && state.lyrics.instrumental ? 'Instrumental' : 'Lyrics unavailable for this song'}</p>
         {onRetry && state.status !== 'loading' && <button className="secondary" onClick={onRetry}>Try lyrics again</button>}
       </div>,
@@ -305,7 +317,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return present(
       <div className="lyrics lyrics-status lyrics-loading" aria-busy="true">{header}
         <div className="lyrics-skeleton" aria-hidden="true"><i /><i /><i /></div>
-        <strong>Finding lyricsâ€¦</strong>
+        <strong>Finding lyrics…</strong>
         <small>Searching for a synced match.</small>
       </div>
     );
@@ -360,7 +372,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     <div className="lyrics-wrap">{header}
       <div className="lyrics-follow-bar">
         <span className="lyrics-mode"><span className="lyrics-sync-dot" aria-hidden="true" />{following ? (lines.some((line) => line.words?.length) ? 'Word-synced lyrics' : 'Synced lyrics') : 'Browsing lyrics'}</span>
-        {!following && <button className="lyrics-resume" onClick={() => { manualUntil.current = 0; setFollowing(true); }}>Resume â†—</button>}
+        {!following && <button className="lyrics-resume" onClick={() => { manualUntil.current = 0; setFollowing(true); }}>Resume</button>}
       </div>
       <div className="lyrics" ref={listRef}
         onWheel={browse}
@@ -382,7 +394,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
             title="Seek to this line"
           >
             {line.words?.length ? <TimedWords words={line.words} active={active >= 0 && line.time === lines[active].time}
-              read={clock.read} offset={offset} /> : <span>{line.text || 'â™ª'}</span>}
+              read={clock.read} offset={offset} /> : <span>{line.text || '♪'}</span>}
           </p>
         ))}
       </div>
@@ -390,7 +402,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
         <span>{state.lyrics.source || 'lrclib.net'}</span>
         <details className="lyrics-offset"><summary>Timing</summary>
           <button type="button" onClick={() => setOffset((value) => Math.round((value - 0.5) * 10) / 10)}>
-            âˆ’0.5s
+            −0.5s
           </button>
           <span>{offset.toFixed(1)}s</span>
           <button type="button" onClick={() => setOffset((value) => Math.round((value + 0.5) * 10) / 10)}>

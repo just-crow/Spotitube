@@ -1,4 +1,5 @@
 export const androidLyrics = (window as unknown as { SpotitubeAndroid?: {
+  downloadLyricsModel?(): boolean;
   lyricsModelInstalled?(): boolean;
   lyricsAudioDownloaded?(id: string): boolean;
   startLyricsTiming?(id: string, lines: string): boolean;
