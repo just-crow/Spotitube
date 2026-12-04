@@ -109,6 +109,9 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   }
   const [chosen, setChosen] = useState<LyricsMatch>();
   const [searching, setSearching] = useState(false);
+  const [pasteFor, setPasteFor] = useState<string>();
+  const [pasteText, setPasteText] = useState('');
+  const pasting = Boolean(video && pasteFor === video.id);
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<LyricsMatch[]>([]);
   const [searchError, setSearchError] = useState('');
@@ -120,7 +123,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       clearTimeout(closeTimer.current); setClosing(false); setFullscreen(true); setFollowing(true);
     }
   }, [fullscreenRequest]);
-  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); }, [video?.id]);
+  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); setPasteFor(undefined); setPasteText(''); }, [video?.id]);
   const [offset, setOffset] = useState(0);
   const activeRef = useRef<HTMLParagraphElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -241,7 +244,29 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     </div>
     <div className="lyrics-track"><strong>{video?.title || 'Your next sing-along'}</strong><small>{video?.author_name}</small></div>
     {timingControl}
-    <button className="lyrics-match-toggle" aria-expanded={searching} onClick={() => { setQuery(video?.title || ''); setSearching(!searching); }}>{searching ? 'Close search' : 'Change lyrics match'}<span aria-hidden="true">{searching ? 'âˆ’' : '+'}</span></button>
+    {video && <button type="button" className="lyrics-match-toggle" aria-expanded={pasting}
+      onClick={() => {
+        setPasteFor(pasting ? undefined : video.id);
+        setPasteText(state.status === 'ready' && state.lyrics.source === 'Pasted lyrics' ? state.lyrics.plain : '');
+        setSearching(false);
+      }}>{pasting ? 'Close pasted lyrics' : 'Paste lyrics'}</button>}
+    {video && pasting && <form className="lyrics-paste" onSubmit={(event) => {
+      event.preventDefault();
+      const plain = pasteText.replace(/\r\n?/g, '\n').trim();
+      if (!/\p{L}/u.test(plain)) return;
+      const lyrics = { plain, synced: [], source: 'Pasted lyrics' };
+      chooseLyrics(video.id, lyrics);
+      setChosen({ title: video.title, artist: video.author_name, duration: video.duration ?? 0, lyrics });
+      setPasteFor(undefined);
+      setPasteText('');
+      setOffset(0);
+    }}>
+      <label htmlFor="lyrics-paste-text">Lyrics for this recording</label>
+      <textarea id="lyrics-paste-text" rows={6} maxLength={20000} value={pasteText}
+        onChange={event => setPasteText(event.target.value)} />
+      <button type="submit" className="secondary" disabled={!/\p{L}/u.test(pasteText)}>Save lyrics</button>
+    </form>}
+    <button className="lyrics-match-toggle" aria-expanded={searching} onClick={() => { setQuery(video?.title || ''); setPasteFor(undefined); setSearching(!searching); }}>{searching ? 'Close search' : 'Change lyrics match'}<span aria-hidden="true">{searching ? 'âˆ’' : '+'}</span></button>
     {searching && <form onSubmit={async (event) => {
       event.preventDefault(); setSearchError('');
       matchRequest.current?.abort();
