@@ -11,13 +11,14 @@ android { compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetC
         require(manifest.isEmpty() || Regex("https://[A-Za-z0-9./_-]+").matches(manifest))
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${manifest}\"")
         applicationId = "com.spotitube"
-        minSdk = 23
+        minSdk = 24
         targetSdk = 35
         versionCode = 37
         versionName = "0.37"
     }
 }
 dependencies {
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("io.ktor:ktor-client-content-negotiation:3.6.0")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.0")
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5")

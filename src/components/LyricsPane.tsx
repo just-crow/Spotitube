@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { chooseLyrics, searchLyricsMatches, type LyricsMatch } from '../lib/lyrics';
-import type { Video, LyricWord } from '../types';
+import type { Video, LyricWord, LyricLine } from '../types';
 import type { LyricsState } from '../hooks/useLyrics';
 
 
@@ -141,7 +141,48 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
 
   const displayState: LyricsState = chosen ? { status: 'ready', lyrics: chosen.lyrics } : state;
   state = displayState;
-  const lines = state.status === 'ready' ? state.lyrics.synced : [];
+  const bridge = (window as unknown as { SpotitubeAndroid?: {
+    lyricsModelInstalled(): boolean;
+    startLyricsTiming(id: string, lines: string): boolean;
+    lyricsTimingStatus(): string;
+    lyricsTimingResult(id: string, lines: string): string;
+    cancelLyricsTiming(): void;
+  } }).SpotitubeAndroid;
+  const sourceLines = state.status === 'ready' ? state.lyrics.synced : [];
+  const key = JSON.stringify(sourceLines);
+  const [generated, setGenerated] = useState<{ id: string; key: string; lines: LyricLine[] }>();
+  const [job, setJob] = useState('');
+  useEffect(() => {
+    if (!bridge?.lyricsTimingResult || !video || key === '[]') return;
+    const id = video.id;
+    let lastResult: string | undefined;
+    const refresh = () => {
+      const status = JSON.parse(bridge.lyricsTimingStatus());
+      setJob(status.id === id ? status.stage : '');
+      const result = bridge.lyricsTimingResult(id, key);
+      if (result && result !== lastResult) {
+        lastResult = result;
+        setGenerated({ id, key, lines: JSON.parse(result) });
+      }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    return () => window.clearInterval(timer);
+  }, [bridge, video?.id, key]);
+  const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
+  const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics'].includes(job);
+  const timingControl = bridge?.startLyricsTiming && video && sourceLines.length > 0 &&
+    !sourceLines.some(line => line.words?.length) && (
+      <div className="lyrics-match-toggle">
+        {generating ? <button onClick={() => bridge.cancelLyricsTiming()}>Cancel word timing</button> :
+          <button onClick={() => {
+            if (!bridge.lyricsModelInstalled() &&
+              !window.confirm('Download the 1.26 GB experimental lyrics model? Use Wi-Fi for the download.')) return;
+            if (!bridge.startLyricsTiming(video.id, key)) setJob('Another song is being processed');
+          }}>{generated?.id === video.id && generated.key === key ? 'Regenerate word timing' : 'Generate word timing'}</button>}
+        {job && <span role="status">{job}</span>}
+      </div>
+    );
   const clock = useLyricsClock(time, playing, trackKey);
   const effective = clock.time - offset;
 
@@ -195,6 +236,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     </button>
     </div>
     <div className="lyrics-track"><strong>{video?.title || 'Your next sing-along'}</strong><small>{video?.author_name}</small></div>
+    {timingControl}
     <button className="lyrics-match-toggle" aria-expanded={searching} onClick={() => { setQuery(video?.title || ''); setSearching(!searching); }}>{searching ? 'Close search' : 'Change lyrics match'}<span aria-hidden="true">{searching ? '−' : '+'}</span></button>
     {searching && <form onSubmit={async (event) => {
       event.preventDefault(); setSearchError('');

@@ -671,6 +671,12 @@ public final class MainActivity extends Activity {
             MainActivity.this.editQueue(key, direction);
         }
 
+        @JavascriptInterface public boolean lyricsModelInstalled() { return LyricsTimingJobs.installed(MainActivity.this); }
+        @JavascriptInterface public boolean startLyricsTiming(String id, String lines) { return LyricsTimingJobs.start(MainActivity.this, id, lines); }
+        @JavascriptInterface public String lyricsTimingStatus() { return LyricsTimingJobs.snapshot(); }
+        @JavascriptInterface public String lyricsTimingResult(String id, String lines) { return LyricsTimingJobs.result(MainActivity.this, id, lines); }
+        @JavascriptInterface public void cancelLyricsTiming() { LyricsTimingJobs.cancel(); }
+
         @JavascriptInterface public String appVersion() { return BuildConfig.VERSION_NAME; }
         @JavascriptInterface public void checkUpdates() {
             runOnUiThread(() -> updates.checkNow());
