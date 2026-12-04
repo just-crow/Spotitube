@@ -18,6 +18,7 @@ android { compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetC
     }
 }
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("io.ktor:ktor-client-content-negotiation:3.6.0")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.0")

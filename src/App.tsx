@@ -1,3 +1,4 @@
+import { LyricsStorageSettings } from './components/LyricsStorageSettings';
 import { nativeAppVersion } from './lib/platform';
 import { nativeCheckUpdates } from './lib/platform';
 import { isDesktop } from './lib/platform';
@@ -1765,6 +1766,7 @@ export default function App() {
               {Object.entries(blockedChannels).map(([id, title]) => <div className="setting-row" key={id}><span>{title}<small>Channel</small></span><button className="secondary" onClick={() => setBlockedChannels((items) => {
                 const next = { ...items }; delete next[id]; return next;
               })}>Unblock</button></div>)}
+              <LyricsStorageSettings />
               <h3>App updates</h3>
               {isDesktop ? <DesktopUpdates /> : isNative && <><p>Installed version {nativeAppVersion()}</p><button className="primary" onClick={nativeCheckUpdates}>Check for updates</button></>}
             </section>

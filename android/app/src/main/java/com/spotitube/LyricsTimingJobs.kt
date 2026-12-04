@@ -1,6 +1,10 @@
 package com.spotitube
 
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import android.util.AtomicFile
 import java.io.File
 import java.net.HttpURLConnection
@@ -16,6 +20,23 @@ internal object LyricsTimingJobs {
     @Volatile private var canceled = false
     @Volatile private var status = "{}"
 
+    fun isRunning(): Boolean = running
+    @JvmStatic fun storage(context: Context): String {
+        val files = context.noBackupFilesDir.listFiles().orEmpty()
+        return JSONObject().put("modelBytes", LyricsModelStore.installed(context)?.length() ?: 0)
+            .put("timingBytes", files.filter { it.name.startsWith("lyrics-timing-") }.sumOf { it.length() })
+            .put("active", running).toString()
+    }
+
+    @JvmStatic @Synchronized
+    fun remove(context: Context, model: Boolean): Boolean {
+        if (running) return false
+        if (model) return LyricsModelStore.remove(context)
+        return context.noBackupFilesDir.listFiles().orEmpty()
+            .filter { it.name.startsWith("lyrics-timing-") }
+            .map { it.delete() }.all { it }
+    }
+
     @JvmStatic fun snapshot(): String = status
     @JvmStatic fun cancel() { canceled = true }
     @JvmStatic fun installed(context: Context): Boolean = LyricsModelStore.installed(context) != null
@@ -26,6 +47,9 @@ internal object LyricsTimingJobs {
         return File(context.noBackupFilesDir, "lyrics-timing-1-" + key + ".json")
     }
 
+    @JvmStatic fun request(context: Context, id: String, lyrics: String): String =
+        resultFile(context, id, lyrics).name
+
     @JvmStatic fun result(context: Context, id: String, lyrics: String): String =
         runCatching { AtomicFile(resultFile(context, id, lyrics)).readFully().decodeToString() }.getOrDefault("")
 
@@ -35,10 +59,18 @@ internal object LyricsTimingJobs {
         running = true
         canceled = false
         val app = context.applicationContext
+        val request = resultFile(app, id, lyrics).name
         fun report(stage: String, progress: Double = 0.0) {
-            status = JSONObject().put("id", id).put("stage", stage).put("progress", progress).toString()
+            status = JSONObject().put("id", id).put("request", request).put("stage", stage).put("progress", progress).toString()
         }
         report("Preparing")
+        try {
+            ContextCompat.startForegroundService(app, Intent(app, LyricsTimingService::class.java))
+        } catch (_: RuntimeException) {
+            running = false
+            report("Open Spotitube to generate word timing")
+            return false
+        }
         executor.execute {
             var temporary: File? = null
             try {
@@ -52,8 +84,17 @@ internal object LyricsTimingJobs {
                     fetchAudio(id, it)
                 }
                 report("Aligning lyrics")
-                val timed = LyricsWordTiming.generate(audio, model, lines, { canceled }) {
-                    report("Aligning lyrics", it)
+                val power = app.getSystemService(PowerManager::class.java)
+                val timed = LyricsWordTiming.generate(audio, model, lines, { canceled }, {
+                    while (!canceled && (PlaybackService.isPlaybackBuffering() ||
+                            (Build.VERSION.SDK_INT >= 29 && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE))) {
+                        report("Waiting to resume analysis")
+                        Thread.sleep(500)
+                    }
+                    report("Aligning lyrics")
+                }) { seconds ->
+                    val duration = lines.optJSONObject(lines.length() - 1)?.optDouble("time", 0.0) ?: 0.0
+                    report("Aligning lyrics", if (duration > 0) (seconds / duration).coerceIn(0.0, 1.0) else 0.0)
                 }
                 if (!canceled) {
                     check((0 until timed.length()).any { timed.getJSONObject(it).has("words") }) {

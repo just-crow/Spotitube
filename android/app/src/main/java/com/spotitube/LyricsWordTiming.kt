@@ -19,19 +19,26 @@ internal object LyricsWordTiming {
         model: File,
         lines: JSONArray,
         canceled: () -> Boolean,
+        yieldForPlayback: () -> Unit,
         progress: (Double) -> Unit,
     ): JSONArray {
         val output = JSONArray(lines.toString())
         val emissions = mutableListOf<FloatArray>()
         LyricsAcousticModel(model).use { acoustic ->
             LyricsAudioDecoder.decode(audio, canceled) { sample, pcm ->
+                yieldForPlayback()
+                if (canceled()) throw java.util.concurrent.CancellationException()
                 val start = (sample / 320).toInt()
+                check(start <= 45_000) { "Recording exceeds the 15-minute analysis limit" }
                 val frames = acoustic.emissions(pcm)
                 val skipUntil = if (start == 0) 0 else minOf(emissions.size, start + 50)
                 while (emissions.size > skipUntil) emissions.removeAt(emissions.lastIndex)
                 frames.drop((emissions.size - start).coerceAtLeast(0)).forEach(emissions::add)
                 progress(emissions.size * FRAME_SECONDS)
             }
+        }
+        if (output.optJSONObject(0)?.isNull("time") == true) {
+            anchorPlainLyrics(output, emissions, canceled)
         }
         for (index in 0 until output.length()) {
             if (canceled()) throw java.util.concurrent.CancellationException()
@@ -63,6 +70,30 @@ internal object LyricsWordTiming {
             line.put("words", result)
         }
         return output
+    }
+
+    private fun anchorPlainLyrics(
+        lines: JSONArray,
+        emissions: List<FloatArray>,
+        canceled: () -> Boolean,
+    ) {
+        val groups = (0 until lines.length()).map { index ->
+            wordPattern.findAll(lines.getJSONObject(index).getString("text"))
+                .flatMap { tokens(it.value) }.toList()
+        }
+        require(groups.all { it.isNotEmpty() }) { "Could not tokenize every line" }
+        val spans = LyricsAlignment.align(emissions.toTypedArray(), groups.flatten().toIntArray(), canceled = canceled)
+            ?: error("No complete alignment")
+        var cursor = 0
+        for ((index, group) in groups.withIndex()) {
+            val line = spans.subList(cursor, cursor + group.size)
+            cursor += group.size
+            val frames = line.last().endFrame - line.first().startFrame
+            check(line.map { it.meanLogProbability }.average() >= -4.0 && frames * FRAME_SECONDS <= 15) {
+                "Could not place every line confidently"
+            }
+            lines.getJSONObject(index).put("time", line.first().startFrame * FRAME_SECONDS)
+        }
     }
 
     private fun tokens(word: String): List<Int> {

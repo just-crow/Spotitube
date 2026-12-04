@@ -197,7 +197,16 @@ export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = fa
   const best = pick(synced, video, title, artist) ?? pick(candidates, video, title, artist);
   if (best) { const lyrics = toLyrics(best); remember(video.id, lyrics); return lyrics; }
   // Only cache a miss when lrclib actually answered; a network error should retry next time.
-  if (!responded) throw new Error('Lyrics service unavailable.');
+  if (!responded) {
+    if (!bypass) {
+      try {
+        const local = localStorage.getItem('spotitube-local-lyrics:' + video.id);
+        if (local) return JSON.parse(local) as Lyrics;
+      } catch { /* A damaged local entry can be refreshed. */ }
+      if (cached?.lyrics) return cached.lyrics;
+    }
+    throw new Error('Lyrics service unavailable.');
+  }
   remember(video.id, null);
   return null;
 }

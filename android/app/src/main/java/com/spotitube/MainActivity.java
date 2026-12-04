@@ -166,6 +166,7 @@ public final class MainActivity extends Activity {
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true);
         web = new WebView(this);
         web.setBackgroundColor(0xff121212);
+        web.setWebChromeClient(new android.webkit.WebChromeClient());
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setSupportZoom(false);
@@ -671,9 +672,22 @@ public final class MainActivity extends Activity {
             MainActivity.this.editQueue(key, direction);
         }
 
+        @JavascriptInterface public String lyricsTimingStorage() { return LyricsTimingJobs.storage(MainActivity.this); }
+        @JavascriptInterface public boolean removeLyricsTimingStorage(boolean model) { return LyricsTimingJobs.remove(MainActivity.this, model); }
         @JavascriptInterface public boolean lyricsModelInstalled() { return LyricsTimingJobs.installed(MainActivity.this); }
-        @JavascriptInterface public boolean startLyricsTiming(String id, String lines) { return LyricsTimingJobs.start(MainActivity.this, id, lines); }
+        @JavascriptInterface public boolean lyricsAudioDownloaded(String id) {
+            return id.matches("[A-Za-z0-9_-]{11}") && OfflineStore.fileFor(MainActivity.this, id) != null;
+        }
+        @JavascriptInterface public boolean startLyricsTiming(String id, String lines) {
+            boolean started = LyricsTimingJobs.start(MainActivity.this, id, lines);
+            if (started && android.os.Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread(() -> requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 74));
+            }
+            return started;
+        }
         @JavascriptInterface public String lyricsTimingStatus() { return LyricsTimingJobs.snapshot(); }
+        @JavascriptInterface public String lyricsTimingRequest(String id, String lines) { return LyricsTimingJobs.request(MainActivity.this, id, lines); }
         @JavascriptInterface public String lyricsTimingResult(String id, String lines) { return LyricsTimingJobs.result(MainActivity.this, id, lines); }
         @JavascriptInterface public void cancelLyricsTiming() { LyricsTimingJobs.cancel(); }
 

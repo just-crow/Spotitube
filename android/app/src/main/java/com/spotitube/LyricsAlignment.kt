@@ -16,8 +16,8 @@ internal object LyricsAlignment {
         if (tokens.isEmpty()) return emptyList()
         if (frames.isEmpty() || tokens.any { it == blank || it !in frames[0].indices }) return null
         val states = tokens.size * 2 + 1
-        if (states.toLong() * frames.size > 16_000_000) return null
-        val steps = Array(frames.size) { ByteArray(states) }
+        if (states.toLong() * frames.size > 80_000_000) return null
+        val steps = Array(frames.size) { ByteArray((states + 3) / 4) }
         val labels = IntArray(states) { state -> if (state % 2 == 0) blank else tokens[state / 2] }
         var previous = FloatArray(states) { Float.NEGATIVE_INFINITY }
         var current = previous.copyOf()
@@ -38,7 +38,8 @@ internal object LyricsAlignment {
                     step = 2
                 }
                 current[state] = best + probabilities[labels[state]]
-                steps[frame][state] = step.toByte()
+                val cell = state / 4
+                steps[frame][cell] = (steps[frame][cell].toInt() or (step shl ((state % 4) * 2))).toByte()
             }
             val reusable = previous
             previous = current
@@ -57,7 +58,7 @@ internal object LyricsAlignment {
                 starts[token] = frame
                 totals[token] += frames[frame][tokens[token]]
             }
-            state -= steps[frame][state]
+            state -= (steps[frame][state / 4].toInt() ushr ((state % 4) * 2)) and 3
         }
         return tokens.indices.map { index ->
             Span(starts[index], ends[index], totals[index] / (ends[index] - starts[index]))
