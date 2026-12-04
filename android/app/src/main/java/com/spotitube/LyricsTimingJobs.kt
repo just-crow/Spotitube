@@ -1,5 +1,6 @@
 package com.spotitube
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -75,6 +76,12 @@ internal object LyricsTimingJobs {
             var temporary: File? = null
             try {
                 val lines = JSONArray(lyrics)
+                val memory = ActivityManager.MemoryInfo()
+                app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
+                if (memory.availMem < LyricsModelStore.SIZE * 2) {
+                    report("Not enough free memory for the lyrics model")
+                    return@execute
+                }
                 val model = LyricsModelStore.install(app, { canceled }) {
                     report("Downloading model", it.toDouble() / LyricsModelStore.SIZE)
                 }
@@ -85,16 +92,20 @@ internal object LyricsTimingJobs {
                 }
                 report("Aligning lyrics")
                 val power = app.getSystemService(PowerManager::class.java)
+                var alignmentProgress = 0.0
                 val timed = LyricsWordTiming.generate(audio, model, lines, { canceled }, {
+                    var waited = false
                     while (!canceled && (PlaybackService.isPlaybackBuffering() ||
                             (Build.VERSION.SDK_INT >= 29 && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE))) {
-                        report("Waiting to resume analysis")
+                        waited = true
+                        report("Waiting to resume analysis", alignmentProgress)
                         Thread.sleep(500)
                     }
-                    report("Aligning lyrics")
+                    if (waited) report("Aligning lyrics", alignmentProgress)
                 }) { seconds ->
                     val duration = lines.optJSONObject(lines.length() - 1)?.optDouble("time", 0.0) ?: 0.0
-                    report("Aligning lyrics", if (duration > 0) (seconds / duration).coerceIn(0.0, 1.0) else 0.0)
+                    alignmentProgress = if (duration > 0) (seconds / duration).coerceIn(0.0, 1.0) else 0.0
+                    report("Aligning lyrics", alignmentProgress)
                 }
                 if (!canceled) {
                     check((0 until timed.length()).any { timed.getJSONObject(it).has("words") }) {
