@@ -267,6 +267,9 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     </button>
     </div>
     <div className="lyrics-track"><strong>{video?.title || 'Your next sing-along'}</strong><small>{video?.author_name}</small></div>
+    {video && <details className="lyrics-options">
+      <summary>Lyrics options</summary>
+      <div className="lyrics-option-controls">
     {timingControl}
     {prompt && <div className="lyrics-paste" role="group" aria-label="Start word timing">
       {prompt.model && <small>The lyrics model is a 1.26 GB download and requires 1.30 GB of free space.</small>}
@@ -318,6 +321,8 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
         setChosen(match); setSearching(false); setOffset(0);
       }}>{match.title} · {match.artist} · {Math.floor(match.duration / 60)}:{String(match.duration % 60).padStart(2, '0')} · {match.lyrics.synced.length ? 'Synced' : 'Unsynced'}</button>)}
     </form>}
+      </div>
+    </details>}
   </div>;
 
   if (fullscreen && video && (state.status !== 'ready' || state.lyrics.instrumental ||
