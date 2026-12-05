@@ -200,7 +200,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     }
     else setJob({ stage: 'Could not start word timing. Try again after the current job finishes.', progress: 0 });
   }
-  const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Waiting to resume analysis'].includes(job.stage);
+  const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Checking word boundaries with Whisper', 'Waiting to resume analysis'].includes(job.stage);
   const timingControl = bridge?.startLyricsTiming && video && input.length > 0 &&
     !sourceLines.some(line => line.words?.length) && (
       <div className="lyrics-match-toggle">

@@ -11,6 +11,14 @@ const length = async file => (await fs.stat(file).catch(() => null))?.size ?? 0;
 
 export function createLyricsJobs(directory, localAudio, remoteAudio) {
   const model = path.join(directory, 'model.onnx');
+  async function whisperConfig() {
+    try {
+      const config = JSON.parse(await fs.readFile(path.join(directory, 'whisper.json'), 'utf8'));
+      if (!path.isAbsolute(config.python) || !path.isAbsolute(config.model)) return;
+      await Promise.all([fs.access(config.python), fs.access(path.join(config.model, 'model.bin'))]);
+      return config;
+    } catch { return undefined; }
+  }
   let controller, status = {};
   const key = ({ id, lines }) => createHash('sha256').update(id + '\n' + lines).digest('hex');
   const valid = args => validId(args.id) && typeof args.lines === 'string' && args.lines.length <= 200000;
@@ -57,9 +65,11 @@ export function createLyricsJobs(directory, localAudio, remoteAudio) {
       }
       report('Aligning lyrics');
       signal.throwIfAborted();
+      const whisper = await whisperConfig();
+      signal.throwIfAborted();
       const lines = await new Promise((resolve, reject) => {
         const worker = new Worker(new URL('./lyrics-worker.mjs', import.meta.url), {
-          workerData: { model, audio: cached || audio, lines: JSON.parse(args.lines) },
+          workerData: { model, audio: cached || audio, lines: JSON.parse(args.lines), whisper },
         });
         const cancel = () => { void worker.terminate(); reject(new Error('Canceled')); };
         signal.addEventListener('abort', cancel, { once: true });
@@ -68,7 +78,7 @@ export function createLyricsJobs(directory, localAudio, remoteAudio) {
         worker.on('message', message => {
           if (message.lines) resolve(message.lines);
           else if (message.error) reject(new Error(message.error));
-          else report('Aligning lyrics', message.progress);
+          else report(message.stage || 'Aligning lyrics', message.progress);
         });
       });
       signal.throwIfAborted();

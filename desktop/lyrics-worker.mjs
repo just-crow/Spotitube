@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import ort from 'onnxruntime-node';
 import ffmpeg from 'ffmpeg-static';
+import { fileURLToPath } from 'node:url';
+import { applyWordBoundaries } from './word-boundaries.mjs';
 
 const labels = "-aienoutsrmkldghybpwcvjzf'qx";
 const cyrillic = Object.fromEntries(Array.from('абвгдђежзијклљмнњопрстћуфхцчџш', (letter, i) =>
@@ -50,7 +52,7 @@ function align(frames, tokens) {
 const confident = spans => spans?.length && spans.reduce((sum, span) =>
   sum + span.score / (span.end - span.start), 0) / spans.length >= -4;
 
-async function generate({ model, audio, lines }) {
+async function generate({ model, audio, lines, whisper }) {
   const exe = ffmpeg.replace('app.asar', 'app.asar.unpacked');
   const { stdout } = await promisify(execFile)(exe, ['-nostdin', '-v', 'error', '-i', audio, '-t', '901',
     '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1'], { encoding: 'buffer', maxBuffer: 60_000_000, timeout: 120_000 });
@@ -76,7 +78,7 @@ async function generate({ model, audio, lines }) {
   const all = plain ? align(frames, groups.flat(2)) : undefined;
   if (plain && !all) throw new Error('Could not align the lyrics to this recording.');
   let cursor = 0, previous = 0;
-  return entries.map(({ wordsFound, ...line }, index) => {
+  const timed = entries.map(({ wordsFound, ...line }, index) => {
     const target = groups[index].flat();
     let spans, from = 0;
     if (plain) {
@@ -103,5 +105,16 @@ async function generate({ model, audio, lines }) {
     }));
     return line;
   });
+  if (!whisper || timed.every(line => line.words?.length || !wordsFor(line.text).length)) return timed;
+  parentPort.postMessage({ stage: 'Checking word boundaries with Whisper' });
+  try {
+    const script = fileURLToPath(new URL('./whisper-boundaries.py', import.meta.url))
+      .replace('app.asar', 'app.asar.unpacked');
+    const { stdout } = await promisify(execFile)(whisper.python, [script, whisper.model, audio],
+      { timeout: 900_000, maxBuffer: 8_000_000, windowsHide: true });
+    return applyWordBoundaries(timed, JSON.parse(stdout), wordsFor, tokensFor);
+  } catch {
+    return timed;
+  }
 }
 generate(workerData).then(lines => parentPort.postMessage({ lines }), error => parentPort.postMessage({ error: error.message }));
