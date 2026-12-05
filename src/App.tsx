@@ -108,6 +108,15 @@ export default function App() {
   const [repeat, setRepeat] = useState(() => read<number>('spotitube-repeat', 0));
   useEffect(() => { write('spotitube-repeat', repeat); }, [repeat]);
   const [expanded, expand] = useState(false);
+  const [editingTracks, setEditingTracks] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !document.querySelector('dialog[open], .lyrics-fullscreen')) expand(false);
+    };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [expanded]);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -242,6 +251,7 @@ export default function App() {
 
   const [playlists, setPlaylists] = useState<Playlist[]>(loadPlaylists);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
+  useEffect(() => setEditingTracks(false), [page, selectedListId]);
   const [name, setName] = useState('');
   const [pick, setPick] = useState<Video>();
   const [actionMessage, setActionMessage] = useState('');
@@ -251,6 +261,7 @@ export default function App() {
     return () => clearTimeout(timeout);
   }, [actionMessage]);
   const [destination, setDestination] = useState('');
+  const [destinationName, setDestinationName] = useState('');
   useEffect(() => {
     write(KEYS.playlists, playlists);
   }, [playlists]);
@@ -1193,12 +1204,8 @@ export default function App() {
           setActionMessage('Saved to your library');
         }}
         onAddToPlaylist={() => {
-          let target = playlists.find((playlist) => !playlist.source);
-          if (!target) {
-            target = { id: uuid(), name: 'My playlist', ids: [] };
-            setPlaylists((items) => [...items, target!]);
-          }
-          setDestination(target.id);
+          setDestination(playlists.find(playlist => !playlist.source)?.id ?? '');
+          setDestinationName('');
           setPick(item);
         }}
         onRemove={
@@ -1239,7 +1246,7 @@ export default function App() {
         </div>
       </div>}
       {actionMessage && <div className="action-toast" role="status">{actionMessage}</div>}
-      <header>
+      <header className="app-header">
         {isDesktop && <DesktopUpdates compact />}
         <button className="brand" onClick={() => navigate('Home')}>
           <span>◉</span> Spotitube
@@ -1249,13 +1256,15 @@ export default function App() {
             ['queued','preparing','downloading'].includes(job.status)).length})</button>}
         <button className="secondary" onClick={() => navigate('Settings')}>Settings</button>
         <nav aria-label="Main navigation">
-          {['Home', 'Library', 'Liked videos', 'Queue', 'Offline'].map((item) => (
+          {['Home', 'Search', 'Library'].map((item) => (
             <button
               key={item}
               className={page === item ? 'selected' : ''}
               aria-current={page === item ? 'page' : undefined}
               onClick={() => {
+                expand(false);
                 navigate(item);
+                if (item === 'Search') requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus());
                 if (item === 'Home') requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }));
               }}
             >
@@ -1275,6 +1284,9 @@ export default function App() {
             onFocus={() => navigate('Search')}
             onChange={(event) => search(event.target.value)}
           />
+          {query && <button type="button" aria-label="Clear search" onClick={() => {
+            search(''); document.querySelector<HTMLInputElement>('.search-form input')?.focus();
+          }}>Clear</button>}
           {isNative && (
             <button type="submit" aria-label="Search YouTube">
               Search
@@ -1282,7 +1294,7 @@ export default function App() {
           )}
         </form>
       </header>
-      <main className={(expanded && video ? 'expanded ' : '') + (page === 'Home' ? 'home-page' : '')}>
+      <main className={[(expanded && video) || (video && !isNative && !audioMode) ? 'expanded' : '', page === 'Home' ? 'home-page' : '', page === 'Search' ? 'search-open' : ''].join(' ')}>
         <aside className="panel library">
           <h2>Your library</h2>
           {!isNative && <a href="/auth/google">Connect YouTube</a>}
@@ -1318,22 +1330,22 @@ export default function App() {
               <small>{likes.length} saved</small>
             </span>
           </button>
-          {videos.map((item) => (
-            <button key={item.id} className="library-link" onClick={() => playVideo(item, videos)}>
-              <img src={item.thumbnail_url} alt="" />
-              <span>
-                {item.title}
-                <small>{item.author_name}</small>
-              </span>
-            </button>
+          {isNative && <button className="library-link" onClick={() => navigate('Offline')}>Downloads</button>}
+          {playlists.map(item => (
+            <button className="library-link" key={item.id} onClick={() => {
+              setSelectedListId(item.id); navigate('My playlist');
+            }}><i aria-hidden="true">♫</i><span>{item.name}<small>{item.ids.length} tracks</small></span></button>
           ))}
         </aside>
         <section className={'panel content' + (page === 'Search' ? ' search-page' : '') + (['Queue', 'Playlist', 'My playlist', 'Liked videos'].includes(page) ? ' outlined-tracks' : '')}>
-          {page === 'Home' && (
+          {(page === 'Library' || (page === 'Home' && !videos.length && !resume)) && (
             <div className="hero">
-              <span className="eyebrow">YOUR YOUTUBE MUSIC LIBRARY</span>
-              <h1>Music for your day</h1>
-              <p>Bring a YouTube video into your library and press play.</p>
+              {page === 'Home' ? <h1>Start listening</h1> : <h2>Your library</h2>}
+              {page === 'Library' && <div className="playlist-actions">
+                <button className="secondary" onClick={() => navigate('Liked videos')}>Liked videos</button>
+                {isNative ? <button className="secondary" onClick={() => navigate('Offline')}>Downloads</button> :
+                  <a href="/auth/google">Connect YouTube</a>}
+              </div>}
               <form onSubmit={add}>
                 <input
                   aria-label="YouTube link"
@@ -1349,7 +1361,7 @@ export default function App() {
               {error && <p role="alert">{error}</p>}
             </div>
           )}
-          {(page === 'Library' || page === 'Home') && (
+          {page === 'Library' && (
             <div className="playlist-browser">
               <h2>Your playlists</h2>
               {playlists.length === 0 && (
@@ -1359,11 +1371,6 @@ export default function App() {
                     <br />
                     Create a playlist to make it yours.
                   </p>
-                  {page === 'Home' && (
-                    <button className="secondary" onClick={() => navigate('Library')}>
-                      Create playlist
-                    </button>
-                  )}
                 </div>
               )}
               {page === 'Library' && (
@@ -1428,6 +1435,15 @@ export default function App() {
               listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads');
             }}>Download playlist</button>}
           {page === 'My playlist' && selectedList && (
+            <div className="collection-hero">
+              <div className="collection-art" aria-hidden="true">
+                {listTracks.length ? listTracks.slice(0, listTracks.length >= 4 ? 4 : 1).map((item, index) =>
+                  <img key={index} src={item.thumbnail_url || undefined} alt="" />) : <span>♫</span>}
+              </div>
+              <div><h1>{selectedList.name}</h1><p>{selectedList.ids.length} tracks</p></div>
+            </div>
+          )}
+          {page === 'My playlist' && selectedList && (
             <div className="playlist-actions">
               {selectedList.source && <small>Linked to YouTube · {selectedList.refreshedAt
                 ? 'Refreshed ' + new Date(selectedList.refreshedAt).toLocaleString()
@@ -1440,6 +1456,10 @@ export default function App() {
                 <option value="artist">Artist</option>
                 <option value="added">Date added</option>
               </select>
+              <button className="secondary" onClick={() => {
+                if (editingTracks || listSelection.length) { setEditingTracks(false); setListSelection([]); }
+                else setEditingTracks(true);
+              }}>{editingTracks || listSelection.length ? 'Done' : selectedList.source ? 'Select tracks' : 'Edit playlist'}</button>
               {listSelection.length > 0 && (
                 <>
                   {isNative && <button className="secondary" onClick={() => {
@@ -1511,30 +1531,36 @@ export default function App() {
               onClick={(event) => event.stopPropagation()}
               onSubmit={(event) => {
                 event.preventDefault();
-                if (!playlists.some((item) => item.id === destination && !item.source)) return;
+                const existing = playlists.find(item => item.id === destination && !item.source);
+                if (!existing && !destinationName.trim()) return;
+                if (existing?.ids.includes(pick.id)) {
+                  setActionMessage('Already in ' + existing.name);
+                  setPick(undefined);
+                  return;
+                }
                 saveVideo(pick);
-                setPlaylists((items) =>
-                  items.map((item) =>
-                    item.id === destination && !item.source && !item.ids.includes(pick.id)
-                      ? withPlaylistIds(item, [...item.ids, pick.id], Date.now())
-                      : item,
-                  ),
-                );
+                setPlaylists(items => existing ? items.map(item => item.id === existing.id
+                  ? withPlaylistIds(item, [...item.ids, pick.id], Date.now()) : item)
+                  : [...items, withPlaylistIds({ id: uuid(), name: destinationName.trim(), ids: [] }, [pick.id], Date.now())]);
                 setPick(undefined);
                 setActionMessage('Added to playlist');
               }}
             >
               <label>
                 Add to playlist{' '}
-                <select value={destination} onChange={(event) => setDestination(event.target.value)}>
-                  {playlists.filter((item) => !item.source).map((item) => (
-                    <option key={item.id} value={item.id}>
+                <strong>{pick.title}</strong>
+                <select aria-label="Destination playlist" value={destination} onChange={(event) => setDestination(event.target.value)}>
+                  <option value="">Create playlist</option>
+                  {playlists.map((item) => (
+                    <option disabled={Boolean(item.source)} key={item.id} value={item.id}>
                       {item.name}
                     </option>
                   ))}
                 </select>
               </label>
-              <button className="primary">Add</button>
+              {!destination && <input aria-label="New playlist name" placeholder="Playlist name"
+                value={destinationName} onChange={event => setDestinationName(event.target.value)} required />}
+              <button className="primary">{destination ? 'Add' : 'Create and add'}</button>
               <button type="button" onClick={() => setPick(undefined)}>
                 Cancel
               </button>
@@ -1609,15 +1635,6 @@ export default function App() {
               ))}
             </section>
           )}
-          {page === 'Home' && [
-            { title: 'Most played in the last 30 days', items: [...topTracks.values()].sort((a, b) => b.count - a.count).map(({ video }) => video) },
-            { title: 'Recently added', items: videos.filter((item) => added[item.id]).sort((a, b) => added[b.id] - added[a.id]) },
-          ].filter(({ items }) => items.length).map(({ title, items }) => (
-            <section key={title}>
-              <h2>{title}</h2>
-              {items.slice(0, 5).map((item, index) => pageRow(item, index, items))}
-            </section>
-          ))}
           {page === 'Home' && recentVideos.length > 0 && (
             <>
               <h2>Recently played</h2>
@@ -1632,14 +1649,19 @@ export default function App() {
               </div>
             </>
           )}
-          <h2 ref={page === 'Search' ? searchResultsHeading : undefined} className={page === 'Search' ? 'search-results-heading' : undefined}>
-            {page === 'My playlist'
-              ? selectedList?.name
-              : page === 'Playlist'
+          {page === 'Home' && [
+            { title: 'Most played in the last 30 days', items: [...topTracks.values()].sort((a, b) => b.count - a.count).map(({ video }) => video) },
+            { title: 'Recently added', items: videos.filter((item) => added[item.id]).sort((a, b) => added[b.id] - added[a.id]) },
+          ].filter(({ items }) => items.length).map(({ title, items }) => (
+            <section key={title}>
+              <h2>{title}</h2>
+              {items.slice(0, 5).map((item, index) => pageRow(item, index, items))}
+            </section>
+          ))}
+          {page !== 'Home' && page !== 'My playlist' && <h2 ref={page === 'Search' ? searchResultsHeading : undefined} className={page === 'Search' ? 'search-results-heading' : undefined}>
+            {page === 'Playlist'
                 ? playlist?.title
-                : page === 'Home'
-                  ? 'Saved videos'
-                  : page === 'Search'
+                : page === 'Search'
                     ? 'Search results'
                     : page === 'Queue'
                       ? 'Play queue'
@@ -1650,7 +1672,7 @@ export default function App() {
                           : page === 'Sync'
                             ? 'Sync'
                             : page}
-          </h2>
+          </h2>}
           {playlistQueue.length > 0 && (
             <div className="playlist-actions">
               <button className="primary" onClick={() => playPlaylist(playlistQueue, false)}>
@@ -1671,7 +1693,10 @@ export default function App() {
               </button>
             </div>
           )}
-          {page === 'Playlist' ? (
+          {page === 'Home' ? (!recentVideos.length && videos.length > 0 && <section>
+            <h2>From your library</h2>
+            {videos.slice(0, 5).map((item, index) => pageRow(item, index, videos))}
+          </section>) : page === 'Playlist' ? (
             playlistStatus ? (
               <p className="empty" role="status">
                 {playlistStatus}
@@ -1735,6 +1760,9 @@ export default function App() {
             )
           ) : page === 'Settings' ? (
             <section className="settings-page">
+              <h3>Account &amp; sync</h3>
+              <div className="setting-row"><span>{syncSession ? 'Signed in' : 'Sync your library across devices'}</span>
+                <button className="secondary" onClick={() => navigate('Sync')}>Account &amp; sync</button></div>
               <h3>Music and recommendations</h3>
               <label className="setting-row"><span>Search catalog<small>Use All videos for obscure uploads, remixes or non-music content.</small></span>
                 <select value={musicSearch ? 'music' : 'all'} onChange={(event) => {
@@ -1767,7 +1795,7 @@ export default function App() {
                 const next = { ...items }; delete next[id]; return next;
               })}>Unblock</button></div>)}
               <LyricsStorageSettings />
-              <h3>App updates</h3>
+              {isNative && <h3>App updates</h3>}
               {isDesktop ? <DesktopUpdates /> : isNative && <><p>Installed version {nativeAppVersion()}</p><button className="primary" onClick={nativeCheckUpdates}>Check for updates</button></>}
             </section>
           ) : page === 'Sync' ? (
@@ -1961,12 +1989,12 @@ export default function App() {
                 })}
               </>
             ) : (
-              <p className="empty">No downloads yet. Tap ↓ on any track to keep it offline.</p>
+              <p className="empty">No downloads yet. Open a track’s More options menu to download it for offline playback.</p>
             )
           ) : shown.length ? (
             shown.map((item, index) =>
               page === 'My playlist' ? (
-                <div className={'playlist-select-row' + (listSelection.length ? ' selecting' : '')} key={listRows[index].row.key}
+                <div className={'playlist-select-row' + (editingTracks || listSelection.length ? ' selecting' : '')} key={listRows[index].row.key}
                   onPointerDown={(event) => {
                     if (event.button !== 0 || !(event.target as HTMLElement).closest('.track-play')) return;
                     cancelSelectionHold();
@@ -1990,7 +2018,7 @@ export default function App() {
                       suppressSelectionClick.current = false;
                       event.preventDefault();
                       event.stopPropagation();
-                    } else if (listSelection.length) {
+                    } else if (editingTracks || listSelection.length) {
                       event.preventDefault();
                       event.stopPropagation();
                       const offset = listRows[index].offset;
@@ -2000,7 +2028,7 @@ export default function App() {
                   }}
                   data-reorder-group="playlist" data-reorder-index={listRows[index].offset}>
                   <div>
-                  {listSelection.length > 0 && <input type="checkbox" aria-label={'Select ' + item.title}
+                  {(editingTracks || listSelection.length > 0) && <input type="checkbox" aria-label={'Select ' + item.title}
                     checked={listSelection.includes(listRows[index].offset)}
                     onChange={(event) => {
                       const offset = listRows[index].offset;
@@ -2032,11 +2060,12 @@ export default function App() {
             </p>
           )}
         </section>
-        <article className={'panel now' + (video ? ' has-content' : '') +
+        <article className={'panel now' + (expanded ? ' is-open' : '') + (video && !isNative && !audioMode ? ' show-video' : '') + (video ? ' has-content' : '') +
           (lyrics.status === 'ready' && !lyrics.lyrics.instrumental &&
             (lyrics.lyrics.synced.length || lyrics.lyrics.plain) ? ' has-lyrics' : '')}>
           <div className="panel-heading">
             <h2>Now playing</h2>
+            {expanded && <button className="secondary" onClick={() => expand(false)}>Close</button>}
             {video && (
               <div className="now-tabs">
                 {isNative ? (
@@ -2190,7 +2219,7 @@ export default function App() {
           )}
         </article>
       </main>
-      <footer className="player" aria-label="Playback controls">
+      <footer className={'player' + (video ? ' has-track' : '') + (expanded ? ' controls-open' : '')} aria-label="Playback controls">
         <div className="track-info">
           {!video && (
             <div className="player-placeholder">
@@ -2205,9 +2234,8 @@ export default function App() {
             <>
               <button type="button" className="player-song-button" aria-label="Open now playing"
                 onClick={() => {
-                  setNowView('lyrics');
-                  if (!isNative) setAudioMode(true);
-                  setLyricsOpenRequest((value) => value + 1);
+                  setNowView('art');
+                  expand(value => !value);
                 }}>
                 <img src={video.thumbnail_url} alt="" />
                 <span className="copy">
@@ -2225,6 +2253,12 @@ export default function App() {
             </>
           )}
         </div>
+        <button type="button" className="mini-play" aria-label={playing ? 'Pause' : 'Play'}
+          disabled={!video || Boolean(isNative && !nativeReady)}
+          onClick={() => playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.()}>
+          {playing ? 'Ⅱ' : '▶'}
+        </button>
+        <progress className="mini-progress" aria-label="Playback progress" value={Math.min(time, duration)} max={duration || 1} />
         <div className="transport">
           <div className="controls">
             {icon('Shuffle', '⤨', changeShuffle, shuffle)}
@@ -2269,7 +2303,7 @@ export default function App() {
           </div>
         </div>
         <div className={'extras' + (isNative ? ' android-volume' : '')}>
-          {icon('Open queue', '☰', () => navigate('Queue'), page === 'Queue')}
+          {icon('Open queue', '☰', () => { expand(false); navigate('Queue'); }, page === 'Queue')}
           <button type="button" className="lyrics-shortcut" aria-label="Open lyrics" disabled={!video} onClick={() => {
             setNowView('lyrics');
             if (!isNative) setAudioMode(true);
