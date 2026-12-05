@@ -175,7 +175,11 @@ export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = fa
     if (wantedArtist && actualArtist && (wantedArtist.includes(actualArtist) || actualArtist.includes(wantedArtist)) &&
         score(candidate, video, title, artist) >= 20) {
       const lyrics = parseMuxLyrics(mux);
-      if (lyrics) { remember(video.id, lyrics); return lyrics; }
+      if (lyrics && (!video.duration || !mux.track.duration ||
+        Math.abs(mux.track.duration - video.duration) <= 5)) {
+        remember(video.id, lyrics);
+        return lyrics;
+      }
     }
   }
   const attempts: string[] = [];
@@ -198,10 +202,20 @@ export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = fa
     }
   }
 
-  const synced = candidates.filter((item) => item.syncedLyrics);
+  const synced = candidates.filter(item => item.syncedLyrics &&
+    (!video.duration || (item.duration && Math.abs(item.duration - video.duration) <= 5)));
   const best = pick(synced, video, title, artist) ?? pick(candidates, video, title, artist);
   const match = best && toLyrics(best);
-  if (match) { remember(video.id, match); return match; }
+  if (match && best) {
+    if (video.duration && !synced.includes(best) && match.synced.length) {
+      const plain = match.plain || match.synced.map(line => line.text).filter(Boolean).join('\n');
+      const lyrics = { ...match, plain, synced: [] };
+      remember(video.id, lyrics);
+      return lyrics;
+    }
+    remember(video.id, match);
+    return match;
+  }
 
   let fallbackAnswered = !artist || !title;
   if (artist && title) {
