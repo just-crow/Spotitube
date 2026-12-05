@@ -6,10 +6,10 @@ export function LyricsStorageSettings() {
   const [job, setJob] = useState<{ request?: string; stage?: string; progress?: number }>({});
   const [confirm, setConfirm] = useState<'download' | 'model' | 'timings'>();
   const [message, setMessage] = useState('');
-  const refresh = () => {
-    const result = androidLyrics?.lyricsTimingStorage?.();
+  const refresh = async () => {
+    const result = await androidLyrics?.lyricsTimingStorage?.();
     if (result) setStorage(JSON.parse(result));
-    setJob(JSON.parse(androidLyrics?.lyricsTimingStatus?.() || '{}'));
+    setJob(JSON.parse((await androidLyrics?.lyricsTimingStatus?.()) || '{}'));
   };
   useEffect(() => {
     refresh();
@@ -18,9 +18,9 @@ export function LyricsStorageSettings() {
   }, []);
   if (!androidLyrics?.lyricsTimingStorage) return null;
 
-  function remove(model: boolean) {
+  async function remove(model: boolean) {
     setConfirm(undefined);
-    const removed = androidLyrics?.removeLyricsTimingStorage?.(model);
+    const removed = await androidLyrics?.removeLyricsTimingStorage?.(model);
     if (removed && !model) {
       try {
         Object.keys(localStorage).filter(key => key.startsWith('spotitube-local-lyrics:'))
@@ -49,10 +49,10 @@ export function LyricsStorageSettings() {
       <span>{confirm === 'download' ? 'Download the 1.26 GB model? You need 1.30 GB of free space.' :
         confirm === 'model' ? 'Remove the model? Saved word timings will still work.' : 'Delete all generated word timings?'}</span>
       <button className="secondary" onClick={() => setConfirm(undefined)}>Cancel</button>
-      <button className="primary" disabled={storage.active} onClick={() => {
+      <button className="primary" disabled={storage.active} onClick={async () => {
         if (confirm !== 'download') { remove(confirm === 'model'); return; }
         setConfirm(undefined);
-        setMessage(androidLyrics?.downloadLyricsModel?.() ? '' : 'Could not start the download. Try again.');
+        setMessage(await androidLyrics?.downloadLyricsModel?.() ? '' : 'Could not start the download. Try again.');
         refresh();
       }}>{confirm === 'download' ? 'Start download' : 'Delete'}</button>
     </div>}

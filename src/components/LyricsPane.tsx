@@ -155,22 +155,32 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   useEffect(() => {
     if (!bridge?.lyricsTimingResult || !video || key === '[]') return;
     const id = video.id;
-    const request = bridge?.lyricsTimingRequest?.(id, key);
+    const request = bridge.lyricsTimingRequest?.(id, key);
+    let disposed = false;
+    let polling = false;
     let lastResult: string | undefined;
-    const refresh = () => {
-      const status = JSON.parse(bridge?.lyricsTimingStatus?.() || '{}');
-      const result = bridge?.lyricsTimingResult?.(id, key);
-      setJob(status.id === id && (!request || status.request === request) ? { stage: status.stage, progress: status.progress } : { stage: '', progress: 0 });
+    const refresh = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+      const status = JSON.parse((await bridge?.lyricsTimingStatus?.()) || '{}');
+      const result = await bridge?.lyricsTimingResult?.(id, key);
+      const requestKey = await request;
+      if (disposed) return;
+      setJob(status.id === id && (!requestKey || status.request === requestKey) ? { stage: status.stage, progress: status.progress } : { stage: '', progress: 0 });
       if (result === lastResult) return;
       lastResult = result;
       setGenerated(result ? { id, key, lines: JSON.parse(result) } : undefined);
       if (result && state.status === 'ready') {
         try { localStorage.setItem('spotitube-local-lyrics:' + id, JSON.stringify(state.lyrics)); } catch { /* Storage can be full. */ }
       }
+      } catch {
+        if (!disposed) setJob({ stage: 'Could not read timing status', progress: 0 });
+      } finally { polling = false; }
     };
-    refresh();
+    void refresh();
     const timer = window.setInterval(refresh, 1000);
-    return () => window.clearInterval(timer);
+    return () => { disposed = true; window.clearInterval(timer); };
   }, [video?.id, key]);
   const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
   const timedLineCount = lines.filter(line => line.words?.length).length;
@@ -180,9 +190,9 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     : 'Word-synced lyrics';
   const [timingPrompt, setTimingPrompt] = useState<{ id: string; key: string; model: boolean; audio: boolean }>();
   const prompt = timingPrompt && timingPrompt.id === video?.id && timingPrompt.key === key ? timingPrompt : undefined;
-  function startTiming(id: string) {
+  async function startTiming(id: string) {
     setTimingPrompt(undefined);
-    if (bridge?.startLyricsTiming?.(id, key)) {
+    if (await bridge?.startLyricsTiming?.(id, key)) {
       setJob({ stage: 'Preparing', progress: 0 });
       if (state.status === 'ready') {
         try { localStorage.setItem('spotitube-local-lyrics:' + id, JSON.stringify(state.lyrics)); } catch { /* Storage can be full. */ }
@@ -195,9 +205,9 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     !sourceLines.some(line => line.words?.length) && (
       <div className="lyrics-match-toggle">
         {generating ? <button onClick={() => bridge?.cancelLyricsTiming?.()}>Cancel word timing</button> :
-          <button onClick={() => {
-            const model = !bridge?.lyricsModelInstalled?.();
-            const audio = !bridge?.lyricsAudioDownloaded?.(video.id);
+          <button onClick={async () => {
+            const model = !(await bridge?.lyricsModelInstalled?.());
+            const audio = !(await bridge?.lyricsAudioDownloaded?.(video.id));
             if (model || audio) setTimingPrompt({ id: video.id, key, model, audio });
             else startTiming(video.id);
           }}>{lines !== sourceLines ? 'Regenerate word timing' : 'Generate word timing'}</button>}
