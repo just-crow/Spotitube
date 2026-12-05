@@ -12,8 +12,6 @@ import androidx.media3.session.MediaSessionService;
 public final class PlaybackService extends MediaSessionService {
     private MediaSession session;
     private static PlaybackService active;
-    private static volatile boolean playbackBuffering;
-    static boolean isPlaybackBuffering() { return playbackBuffering; }
     private android.media.audiofx.LoudnessEnhancer enhancer;
     private int boost;
     private int audioSession;
@@ -93,7 +91,6 @@ public final class PlaybackService extends MediaSessionService {
             }
 
             @Override public void onPlaybackStateChanged(int state) {
-                playbackBuffering = state == androidx.media3.common.Player.STATE_BUFFERING;
                 if (state != androidx.media3.common.Player.STATE_READY) {
                     player.setPreloadConfiguration(ExoPlayer.PreloadConfiguration.DEFAULT);
                 }
@@ -144,7 +141,6 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
-        playbackBuffering = false;
         active = null;
         releaseEnhancer();
         session.getPlayer().release();

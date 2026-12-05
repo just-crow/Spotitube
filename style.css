@@ -230,8 +230,6 @@ input[type=range]:disabled { cursor: default; opacity: .35; }
 .lyrics-heading button { font-size:11px; border-radius:8px; padding:8px 10px; }
 .lyrics-heading button:hover { background:#ffffff10; color:#fff; }
 .lyrics-match-toggle { display:flex; justify-content:space-between; align-items:center; width:100%; color:#bed0c4; background:#ffffff05; border:1px solid #ffffff0b; }
-.lyrics-paste { display:grid; gap:8px; width:100%; max-width:420px; align-self:center; }
-.lyrics-paste textarea { width:100%; box-sizing:border-box; resize:vertical; padding:10px; border:1px solid #ffffff35; border-radius:8px; background:#121212; color:#fff; font:inherit; }
 .lyrics-match-toggle span { font-size:16px; line-height:1; }
 .lyrics-heading form { display:grid; gap:8px; max-height:220px; overflow:auto; padding:4px; animation:lyrics-enter .25s ease-out both; }
 .lyrics-heading form input { width:100%; border-radius:9px; background:#101c16; }

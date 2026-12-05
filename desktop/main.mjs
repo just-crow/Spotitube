@@ -1,4 +1,3 @@
-import { createLyricsJobs } from './lyrics.mjs';
 import { app, BrowserWindow, ipcMain, protocol, net, dialog, shell, Menu } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,15 +36,10 @@ if (locked) app.whenReady().then(async () => {
     headers.set('Content-Type', contentTypes[path.extname(file)] || 'application/octet-stream');
     return new Response(response.body, { headers });
   });
-  const lyrics = createLyricsJobs(path.join(app.getPath('userData'), 'lyrics'), id => downloads.local(id), async (id, signal) => {
-    const stream = await catalog.resolve(id, false, signal);
-    return net.fetch(stream.url, { headers: stream.headers, signal });
-  });
   ipcMain.handle('spotitube', async (event, method, args) => {
     if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame || !event.senderFrame.url.startsWith('spotitube://app/')) throw new Error('Untrusted caller.');
-    if (/^(lyrics|startLyrics|cancelLyrics|downloadLyrics|deleteLyrics)/.test(method)) return lyrics(method, args);
     switch (method) {
-      case 'bootstrap': return { version: app.getVersion() + ' Â· Windows', jobs: downloads.snapshot(), update: updates.snapshot() };
+      case 'bootstrap': return { version: app.getVersion() + ' · Windows', jobs: downloads.snapshot(), update: updates.snapshot() };
       case 'resolve': {
         if (!validId(args.id)) throw new Error('Invalid video.');
         let signal;
@@ -91,7 +85,7 @@ if (locked) app.whenReady().then(async () => {
       await updates.check();
       const state = updates.snapshot();
       if (state.status === 'ready') { const result = await dialog.showMessageBox(window, { message: `Spotitube ${state.availableVersion} is ready`, detail: 'Restart now to install, or close the app later to apply the update.', buttons: ['Restart and install', 'Later'], cancelId: 1 }); if (!result.response) updates.install(); }
-      else await dialog.showMessageBox(window, { message: state.status === 'downloading' ? 'Downloading update in the background' : state.status === 'up-to-date' ? 'Spotitube is up to date' : state.error || 'Checking for updates', detail: 'See Settings â†’ App updates for progress.' });
+      else await dialog.showMessageBox(window, { message: state.status === 'downloading' ? 'Downloading update in the background' : state.status === 'up-to-date' ? 'Spotitube is up to date' : state.error || 'Checking for updates', detail: 'See Settings → App updates for progress.' });
     } }, { type: 'separator' }, { role: 'quit' }] },
     { role: 'editMenu' }, { label: 'View', submenu: [{ role: 'togglefullscreen' }, { role: 'toggleDevTools' }] },
   ]));

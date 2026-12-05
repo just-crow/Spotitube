@@ -2,7 +2,7 @@ import { fetchMuxLyrics, parseMuxLyrics } from './lrcmux';
 import type { LyricLine, Lyrics, Video } from '../types';
 import { KEYS, read, write } from './storage';
 
-type CacheEntry = { lyrics: Lyrics | null; at: number; checkedPlainFallback?: boolean };
+type CacheEntry = { lyrics: Lyrics | null; at: number };
 type LrclibResult = {
   id?: number;
   trackName?: string;
@@ -21,7 +21,7 @@ const overrides: Record<string, Lyrics> = read('spotitube-lyrics-choices', {});
 const cache: Record<string, CacheEntry> = read<Record<string, CacheEntry>>('spotitube-lyrics-v4', {});
 
 function remember(id: string, lyrics: Lyrics | null): void {
-  cache[id] = { lyrics, at: Date.now(), checkedPlainFallback: true };
+  cache[id] = { lyrics, at: Date.now() };
   const entries = Object.entries(cache);
   if (entries.length > MAX_CACHED) {
     entries
@@ -152,14 +152,9 @@ function pick(results: LrclibResult[], video: Video, title: string, artist: stri
 }
 
 export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = false): Promise<Lyrics | null> {
-  const chosen = overrides[video.id];
-  if (chosen && (!bypass || chosen.source === "Pasted lyrics")) return chosen;
-  if (!bypass) {
-    const saved = read<Lyrics | null>('spotitube-local-lyrics:' + video.id, null);
-    if (saved) return saved;
-  }
+  if (!bypass && overrides[video.id]) return overrides[video.id];
   const cached = cache[video.id];
-  if (!bypass && cached && (cached.lyrics || cached.checkedPlainFallback) && Date.now() - cached.at < (cached.lyrics ? HIT_TTL : MISS_TTL)) {
+  if (!bypass && cached && Date.now() - cached.at < (cached.lyrics ? HIT_TTL : MISS_TTL)) {
     return cached.lyrics;
   }
 
@@ -175,11 +170,7 @@ export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = fa
     if (wantedArtist && actualArtist && (wantedArtist.includes(actualArtist) || actualArtist.includes(wantedArtist)) &&
         score(candidate, video, title, artist) >= 20) {
       const lyrics = parseMuxLyrics(mux);
-      if (lyrics && (!video.duration || !mux.track.duration ||
-        Math.abs(mux.track.duration - video.duration) <= 5)) {
-        remember(video.id, lyrics);
-        return lyrics;
-      }
+      if (lyrics) { remember(video.id, lyrics); return lyrics; }
     }
   }
   const attempts: string[] = [];
@@ -202,60 +193,11 @@ export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = fa
     }
   }
 
-  const synced = candidates.filter(item => item.syncedLyrics &&
-    (!video.duration || (item.duration && Math.abs(item.duration - video.duration) <= 5)));
+  const synced = candidates.filter((item) => item.syncedLyrics);
   const best = pick(synced, video, title, artist) ?? pick(candidates, video, title, artist);
-  const match = best && toLyrics(best);
-  if (match && best) {
-    if (video.duration && !synced.includes(best) && match.synced.length) {
-      const plain = match.plain || match.synced.map(line => line.text).filter(Boolean).join('\n');
-      const lyrics = { ...match, plain, synced: [] };
-      remember(video.id, lyrics);
-      return lyrics;
-    }
-    remember(video.id, match);
-    return match;
-  }
-
-  let fallbackAnswered = !artist || !title;
-  if (artist && title) {
-    const request = new AbortController();
-    const abort = () => request.abort();
-    signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) abort();
-    const timer = setTimeout(abort, 4500);
-    try {
-      const path = [artist, title].map(encodeURIComponent).join('/');
-      const response = await fetch('https://api.lyrics.ovh/v1/' + path, { signal: request.signal });
-      fallbackAnswered = response.status === 404;
-      if (response.ok) {
-        const data = await response.json() as { lyrics?: unknown };
-        const plain = typeof data.lyrics === 'string' ? data.lyrics.trim() : '';
-        fallbackAnswered = true;
-        if (plain && plain.length <= 20000) {
-          const lyrics: Lyrics = { plain, synced: [], source: 'Lyrics.ovh' };
-          remember(video.id, lyrics);
-          return lyrics;
-        }
-      }
-    } catch {
-      // Leave transient failures retryable.
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-    }
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-  }
-  if (!responded || !fallbackAnswered) {
-    if (!bypass) {
-      try {
-        const local = localStorage.getItem('spotitube-local-lyrics:' + video.id);
-        if (local) return JSON.parse(local) as Lyrics;
-      } catch { /* A damaged local entry can be refreshed. */ }
-      if (cached?.lyrics) return cached.lyrics;
-    }
-    throw new Error('Lyrics service unavailable.');
-  }
+  if (best) { const lyrics = toLyrics(best); remember(video.id, lyrics); return lyrics; }
+  // Only cache a miss when lrclib actually answered; a network error should retry next time.
+  if (!responded) throw new Error('Lyrics service unavailable.');
   remember(video.id, null);
   return null;
 }
@@ -269,4 +211,4 @@ export async function searchLyricsMatches(query: string, signal: AbortSignal): P
     return lyrics ? [{ title: item.trackName || '', artist: item.artistName || '', duration: item.duration || 0, lyrics }] : [];
   });
 }
-export function chooseLyrics(id: string, lyrics: Lyrics) { overrides[id] = lyrics; write('spotitube-local-lyrics:' + id, null); write('spotitube-lyrics-choices', overrides); remember(id, lyrics); }
+export function chooseLyrics(id: string, lyrics: Lyrics) { overrides[id] = lyrics; write('spotitube-lyrics-choices', overrides); remember(id, lyrics); }
