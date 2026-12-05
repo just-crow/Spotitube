@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { LyricsStorageSettings } from './components/LyricsStorageSettings';
 import { nativeAppVersion } from './lib/platform';
 import { nativeCheckUpdates } from './lib/platform';
@@ -107,6 +108,7 @@ export default function App() {
   const [shuffle, toggleShuffle] = useState(false);
   const [repeat, setRepeat] = useState(() => read<number>('spotitube-repeat', 0));
   useEffect(() => { write('spotitube-repeat', repeat); }, [repeat]);
+  const [removeDownload, setRemoveDownload] = useState<Video>();
   const [expanded, expand] = useState(false);
   const [editingTracks, setEditingTracks] = useState(false);
   useEffect(() => {
@@ -961,6 +963,8 @@ export default function App() {
 
   const [playlistUrl, setPlaylistUrl] = useState('');
   const [importStatus, setImportStatus] = useState('');
+  const importDialog = useRef<HTMLDialogElement>(null);
+  const importTrigger = useRef<HTMLButtonElement>(null);
   const [importing, setImporting] = useState(false);
   const [spotifyMissed, setSpotifyMissed] = useState<string[]>([]);
 
@@ -1132,6 +1136,7 @@ export default function App() {
         : item,
     ));
   }
+  const currentQueueIndex = queue.findIndex(row => row.key === current?.key);
   const playlistQueue = page === 'Playlist' ? playlistTracks : page === 'My playlist' ? listTracks : [];
   const shown =
     page === 'My playlist'
@@ -1227,6 +1232,18 @@ export default function App() {
 
   return (
     <>
+      {removeDownload && <div className="playlist-dialog-backdrop" onClick={() => setRemoveDownload(undefined)}>
+        <div className="playlist-dialog" role="dialog" aria-modal="true" aria-label="Remove download"
+          onClick={event => event.stopPropagation()}>
+          <strong>{removeDownload.title}</strong>
+          <p>Remove the offline copy from this device?</p>
+          <button className="secondary" onClick={() => setRemoveDownload(undefined)}>Cancel</button>
+          <button className="primary" onClick={() => {
+            nativeDeleteDownload(removeDownload.id);
+            setRemoveDownload(undefined);
+          }}>Remove offline copy</button>
+        </div>
+      </div>}
       {blockTarget && <div className="playlist-dialog-backdrop" onClick={() => setBlockTarget(undefined)}>
         <div className="playlist-dialog" role="dialog" aria-modal="true" aria-label="Recommendation preferences" onClick={(event) => event.stopPropagation()}>
           <strong>{blockTarget.title}</strong>
@@ -1343,6 +1360,7 @@ export default function App() {
               {page === 'Home' ? <h1>Start listening</h1> : <h2>Your library</h2>}
               {page === 'Library' && <div className="playlist-actions">
                 <button className="secondary" onClick={() => navigate('Liked videos')}>Liked videos</button>
+                <button className="secondary" onClick={() => navigate('Queue')}>Queue</button>
                 {isNative ? <button className="secondary" onClick={() => navigate('Offline')}>Downloads</button> :
                   <a href="/auth/google">Connect YouTube</a>}
               </div>}
@@ -1413,17 +1431,25 @@ export default function App() {
             </div>
           )}
           {(isNative || canImportSpotify) && page === 'Library' && (
-            <form onSubmit={importPlaylist}>
-              <input
-                aria-label="Playlist link"
-                placeholder={!isNative ? 'Paste Spotify playlist link' : canImportSpotify ? 'Paste Spotify or YouTube playlist link' : 'Paste YouTube playlist link'}
-                value={playlistUrl}
-                onChange={(event) => setPlaylistUrl(event.target.value)}
-              />
-              <button className="primary" disabled={importing}>
-                Import playlist
+            <div className="playlist-import">
+              <button ref={importTrigger} className="secondary" onClick={() => importDialog.current?.showModal()}>
+                {importing ? 'View playlist import' : 'Import playlist'}
               </button>
-            </form>
+              <dialog ref={importDialog} className="track-menu" aria-labelledby="import-title"
+                onClose={() => importTrigger.current?.focus()}>
+                <div className="track-menu-body">
+                  <h2 id="import-title">Import playlist</h2>
+                  <p>{isNative ? (canImportSpotify ? 'YouTube or Spotify playlist' : 'YouTube playlist') : 'Spotify playlist'}</p>
+                  <form onSubmit={importPlaylist}>
+                    <input aria-label="Playlist link" placeholder="Paste a playlist link" value={playlistUrl}
+                      autoFocus required onChange={event => setPlaylistUrl(event.target.value)} />
+                    <button className="primary" disabled={importing}>{importing ? 'Importing…' : 'Import'}</button>
+                  </form>
+                  {importStatus && <p role="status">{importStatus}</p>}
+                  <button type="button" className="secondary" onClick={() => importDialog.current?.close()}>Close</button>
+                </div>
+              </dialog>
+            </div>
           )}
           {isNative && page === 'My playlist' && selectedList?.source && (
             <button className="primary" disabled={importing} onClick={() => syncPlaylist(selectedList.source!)}>
@@ -1503,28 +1529,33 @@ export default function App() {
           {(isNative || canImportSpotify) && (page === 'Library' || page === 'My playlist') && importStatus && (
             <p role="status">{importStatus}</p>
           )}
-          {page === 'Library' && spotifyMissed.length > 0 && (
+          {(page === 'Library' || page === 'My playlist') && spotifyMissed.length > 0 && (
             <details>
               <summary>Unmatched songs ({spotifyMissed.length})</summary>
               <ul>{spotifyMissed.map((title, index) => <li key={index}>{title}</li>)}</ul>
             </details>
           )}
-          {isNative && page === 'Offline' && <section className="download-jobs">
-            <h2>Downloading</h2>
-            {downloadJobs.length === 0 && <p>No downloads in progress.</p>}
-            {downloadJobs.map((job) => <div className="download-job" key={job.id}>
-              <img src={job.thumbnail_url} alt="" />
-              <div><strong>{job.title}</strong><small>{job.author_name}</small>
-                <p role="status">{job.status} · {(job.received / 1048576).toFixed(1)} MB
-                  {job.total > 0 && <> / {(job.total / 1048576).toFixed(1)} MB · {Math.floor(job.received / job.total * 100)}%</>}</p>
-                <progress max={job.total > 0 ? job.total : 1} value={job.total > 0 ? job.received : undefined} />
-              </div>
-              {['queued','preparing','downloading'].includes(job.status)
-                ? <button onClick={() => nativeCancelDownload(job.id)}>Cancel</button>
-                : ['failed','canceled'].includes(job.status)
-                  ? <button onClick={() => nativeRetryDownload(job.id)}>Retry</button> : null}
-            </div>)}
-            </section>}
+          {isNative && page === 'Offline' && <section className="download-jobs" aria-labelledby="download-progress-title">
+            <h2 id="download-progress-title">In progress</h2>
+            {!downloadJobs.some(job => job.status !== 'completed') && <p>No pending downloads.</p>}
+            {downloadJobs.filter(job => job.status !== 'completed').map(job => {
+              const active = ['queued', 'preparing', 'downloading'].includes(job.status);
+              const percent = job.total > 0 ? Math.min(100, Math.floor(job.received / job.total * 100)) : undefined;
+              return <div className="download-job" key={job.id}>
+                <span className="track-art">{job.thumbnail_url && <img src={job.thumbnail_url} alt="" />}</span>
+                <div><strong>{job.title}</strong><small>{job.author_name}</small>
+                  <p>{job.status} · {(job.received / 1048576).toFixed(1)} MB
+                    {percent !== undefined && <> / {(job.total / 1048576).toFixed(1)} MB · {percent}%</>}</p>
+                  {active && <progress aria-label={'Download progress for ' + job.title}
+                    max={job.total > 0 ? job.total : 1} value={percent === undefined ? undefined : Math.min(job.total, job.received)} />}
+                </div>
+                {active ? <button className="secondary" aria-label={'Cancel download of ' + job.title}
+                  onClick={() => nativeCancelDownload(job.id)}>Cancel</button> :
+                  <button className="secondary" aria-label={'Retry download of ' + job.title}
+                    onClick={() => nativeRetryDownload(job.id)}>Retry</button>}
+              </div>;
+            })}
+          </section>}
           {pick && (
             <div className="playlist-dialog-backdrop" onClick={() => setPick(undefined)}>
             <form role="dialog" aria-modal="true" aria-label="Add to playlist" className="playlist-dialog"
@@ -1658,7 +1689,7 @@ export default function App() {
               {items.slice(0, 5).map((item, index) => pageRow(item, index, items))}
             </section>
           ))}
-          {page !== 'Home' && page !== 'My playlist' && <h2 ref={page === 'Search' ? searchResultsHeading : undefined} className={page === 'Search' ? 'search-results-heading' : undefined}>
+          {page !== 'Home' && page !== 'My playlist' && page !== 'Artist' && <h2 ref={page === 'Search' ? searchResultsHeading : undefined} className={page === 'Search' ? 'search-results-heading' : undefined}>
             {page === 'Playlist'
                 ? playlist?.title
                 : page === 'Search'
@@ -1667,9 +1698,7 @@ export default function App() {
                       ? 'Play queue'
                       : page === 'Offline'
                         ? 'Downloaded'
-                        : page === 'Artist'
-                          ? artistData?.name || 'Artist'
-                          : page === 'Sync'
+                        : page === 'Sync'
                             ? 'Sync'
                             : page}
           </h2>}
@@ -1707,9 +1736,12 @@ export default function App() {
           ) : page === 'Queue' ? (
             queue.length ? (
               queue.map((item, index) => (
+                <Fragment key={item.key}>
+                {index === 0 && currentQueueIndex > 0 && <h3 className="queue-section-title">Played</h3>}
+                {index === currentQueueIndex && <h3 className="queue-section-title">Now playing</h3>}
+                {index === currentQueueIndex + 1 && <h3 className="queue-section-title">Up next</h3>}
                 <div
-                  className={'track' + (item.key === current?.key ? ' is-playing' : '')}
-                  key={item.key}
+                  className={'track queue-track' + (item.key === current?.key ? ' is-playing' : '')}
                   data-reorder-group="queue"
                   data-reorder-index={index}
                 >
@@ -1722,18 +1754,18 @@ export default function App() {
                     </span>
                   </button>
                   <div className="track-actions">
-                  {editableQueue && index > queue.findIndex((row) => row.key === current?.key) &&
+                  {editableQueue && index > currentQueueIndex &&
                     dragHandle('queue', index, (from, to) => {
-                      if (from === to || to <= queue.findIndex((row) => row.key === current?.key)) return;
+                      if (from === to || to <= currentQueueIndex) return;
                       const ordered = [...queue];
                       ordered.splice(to, 0, ...ordered.splice(from, 1));
                       if (isNative && current) nativeEditQueue(item.key, to - from);
                       setQueue(ordered);
                     })}
-                  {[-1, 1].map((direction) => (
+                  {editableQueue && index > currentQueueIndex && [-1, 1].map((direction) => (
                     <button key={direction} aria-label={direction < 0 ? 'Move up' : 'Move down'}
-                      disabled={!editableQueue || index <= queue.findIndex((row) => row.key === current?.key)
-                        || index + direction <= queue.findIndex((row) => row.key === current?.key)
+                      disabled={!editableQueue || index <= currentQueueIndex
+                        || index + direction <= currentQueueIndex
                         || index + direction < 0 || index + direction >= queue.length}
                       onClick={() => {
                         const ordered = [...queue];
@@ -1742,7 +1774,7 @@ export default function App() {
                         setQueue(ordered);
                       }}>{direction < 0 ? '↑' : '↓'}</button>
                   ))}
-                  {icon(
+                  {editableQueue && index > currentQueueIndex && icon(
                     'Remove from queue',
                     '×',
                     () => {
@@ -1750,13 +1782,18 @@ export default function App() {
                       setQueue((list) => list.filter((row) => row.key !== item.key));
                     },
                     false,
-                    !editableQueue || index <= queue.findIndex((row) => row.key === current?.key),
+                    !editableQueue || index <= currentQueueIndex,
                   )}
                   </div>
                 </div>
+                </Fragment>
               ))
             ) : (
-              <p className="empty">Play a track or add one to the queue.</p>
+              <div className="empty"><p>The queue is empty.</p>
+                <button className="secondary" onClick={() => {
+                  navigate('Search');
+                  requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus());
+                }}>Add from search</button></div>
             )
           ) : page === 'Settings' ? (
             <section className="settings-page">
@@ -1888,8 +1925,7 @@ export default function App() {
                   <div className="artist-avatar artist-avatar-fallback">♫</div>
                 )}
                 <div>
-                  <span className="eyebrow">ARTIST</span>
-                  <h1>{artistData?.name || 'Artist'}</h1>
+                    <h1>{artistData?.name || 'Artist'}</h1>
                   <p className="artist-status">
                     {artistStatus ||
                       (artistData
@@ -1904,28 +1940,6 @@ export default function App() {
                   </p>
                 </div>
               </div>
-              {artistData?.description && <p className="artist-description">{artistData.description}</p>}
-              {artistData && artistData.playlists.length > 0 && (
-                <>
-                  <h2>Albums &amp; playlists</h2>
-                  {artistData.playlists.map((item) => (
-                    <button
-                      key={item.id}
-                      className="library-link playlist-link"
-                      onClick={() => {
-                        syncPlaylist(item.id);
-                        navigate('My playlist');
-                      }}
-                    >
-                      <i>♫</i>
-                      <span>
-                        {item.title}
-                        <small>{item.count ? `${item.count} videos` : 'Playlist'}</small>
-                      </span>
-                    </button>
-                  ))}
-                </>
-              )}
               {artistData && artistData.uploads.length > 0 && (
                 <>
                   <h2>Uploads</h2>
@@ -1939,6 +1953,29 @@ export default function App() {
                   </div>
                 </>
               )}
+              {artistData && artistData.playlists.length > 0 && (
+                <>
+                  <h2>Albums &amp; playlists</h2>
+                  {artistData.playlists.map((item) => (
+                    <button
+                      key={item.id}
+                      className="library-link playlist-link"
+                      onClick={() => {
+                        syncPlaylist(item.id);
+                        navigate('Library');
+                      }}
+                    >
+                      <i>♫</i>
+                      <span>
+                        {item.title}
+                        <small>{item.count ? `Import · ${item.count} videos` : 'Import playlist'}</small>
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {artistData?.description && <details className="artist-about"><summary>About this channel</summary>
+                <p className="artist-description">{artistData.description}</p></details>}
               {artistData && !artistData.uploads.length && !artistData.playlists.length && !artistStatus && (
                 <p className="empty">Nothing public on this channel yet.</p>
               )}
@@ -1983,7 +2020,9 @@ export default function App() {
                           </small>
                         </span>
                       </button>
-                      {icon('Delete download', '×', () => nativeDeleteDownload(item.id))}
+                      <button type="button" className="secondary remove-download" onClick={() => {
+                        setRemoveDownload(asVideo);
+                      }}>Remove download</button>
                     </div>
                   );
                 })}

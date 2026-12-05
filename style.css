@@ -454,3 +454,19 @@ main > .now:has(.now-playing-cover):not(.is-open) { min-height:0; }
 .lyrics-options > summary { cursor:pointer; width:max-content; margin:auto; padding:8px 12px; border-radius:8px; color:#e3ebe5; }
 .lyrics-options > summary:hover { background:#ffffff12; }
 .lyrics-option-controls { display:grid; justify-items:center; gap:8px; padding-block:8px; }
+.playlist-import { margin-block:16px; }
+.playlist-import .track-menu-body h2, .playlist-import .track-menu-body p { margin:4px 0; }
+.playlist-import .track-menu-body form { display:grid; gap:8px; }
+.playlist-import .track-menu-body input { width:100%; }
+.queue-section-title { margin:18px 0 4px; font-size:14px; color:var(--muted); }
+.track.queue-track { flex-wrap:nowrap; gap:4px; padding:4px; min-height:56px; }
+.track.queue-track .track-play { flex:1 1 0; min-width:0; margin:0; }
+.artist-about { margin-block:24px; color:var(--muted); }
+.artist-about summary { cursor:pointer; min-height:44px; align-content:center; color:#f5f5f5; }
+.download-job .track-art { width:48px; height:48px; }
+.remove-download { flex:none; font-size:12px; }
+@media (max-width:767px) {
+  .track.queue-track .index { display:none; }
+  .track.queue-track .track-actions { gap:0; }
+  .track.queue-track .track-actions button { min-width:32px; min-height:44px; padding-inline:3px; }
+}
