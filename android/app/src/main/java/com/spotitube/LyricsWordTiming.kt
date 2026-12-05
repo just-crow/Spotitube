@@ -45,7 +45,9 @@ internal object LyricsWordTiming {
             val line = output.getJSONObject(index)
             if (!line.has("time") || line.optJSONArray("words")?.length()?.let { it > 0 } == true) continue
             val start = line.getDouble("time")
-            val end = if (index + 1 < output.length()) output.getJSONObject(index + 1).optDouble("time", start + 8) else start + 8
+            val end = (index + 1 until output.length()).asSequence()
+                .map { output.getJSONObject(it).optDouble("time", start) }
+                .firstOrNull { it > start } ?: (start + 8)
             val from = ((start - 0.25) / FRAME_SECONDS).toInt().coerceIn(0, emissions.size)
             val to = (minOf(end + 0.25, start + 15) / FRAME_SECONDS).toInt().coerceIn(from, emissions.size)
             val words = wordPattern.findAll(line.getString("text")).toList()

@@ -120,8 +120,9 @@ internal object LyricsTimingJobs {
                     report("Aligning lyrics", alignmentProgress)
                 }
                 if (!canceled) {
-                    check((0 until timed.length()).any { timed.getJSONObject(it).has("words") }) {
-                        "No reliable word timings"
+                    if ((0 until timed.length()).none { timed.getJSONObject(it).has("words") }) {
+                        report("No reliable word timings found. Try a different lyrics match.")
+                        return@execute
                     }
                     val file = AtomicFile(resultFile(app, id, lyrics))
                     val output = file.startWrite()

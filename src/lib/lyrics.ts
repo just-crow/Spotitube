@@ -154,6 +154,10 @@ function pick(results: LrclibResult[], video: Video, title: string, artist: stri
 export async function fetchLyrics(video: Video, signal: AbortSignal, bypass = false): Promise<Lyrics | null> {
   const chosen = overrides[video.id];
   if (chosen && (!bypass || chosen.source === "Pasted lyrics")) return chosen;
+  if (!bypass) {
+    const saved = read<Lyrics | null>('spotitube-local-lyrics:' + video.id, null);
+    if (saved) return saved;
+  }
   const cached = cache[video.id];
   if (!bypass && cached && (cached.lyrics || cached.checkedPlainFallback) && Date.now() - cached.at < (cached.lyrics ? HIT_TTL : MISS_TTL)) {
     return cached.lyrics;
@@ -251,4 +255,4 @@ export async function searchLyricsMatches(query: string, signal: AbortSignal): P
     return lyrics ? [{ title: item.trackName || '', artist: item.artistName || '', duration: item.duration || 0, lyrics }] : [];
   });
 }
-export function chooseLyrics(id: string, lyrics: Lyrics) { overrides[id] = lyrics; write('spotitube-lyrics-choices', overrides); remember(id, lyrics); }
+export function chooseLyrics(id: string, lyrics: Lyrics) { overrides[id] = lyrics; write('spotitube-local-lyrics:' + id, null); write('spotitube-lyrics-choices', overrides); remember(id, lyrics); }

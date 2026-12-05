@@ -173,11 +173,21 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return () => window.clearInterval(timer);
   }, [video?.id, key]);
   const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
+  const timedLineCount = lines.filter(line => line.words?.length).length;
+  const lyricLineCount = lines.filter(line => /\p{L}/u.test(line.text)).length;
+  const timingLabel = timedLineCount === 0 ? 'Synced lyrics' : timedLineCount < lyricLineCount
+    ? 'Word timing on ' + timedLineCount + ' of ' + lyricLineCount + ' lines'
+    : 'Word-synced lyrics';
   const [timingPrompt, setTimingPrompt] = useState<{ id: string; key: string; model: boolean; audio: boolean }>();
   const prompt = timingPrompt && timingPrompt.id === video?.id && timingPrompt.key === key ? timingPrompt : undefined;
   function startTiming(id: string) {
     setTimingPrompt(undefined);
-    if (bridge?.startLyricsTiming?.(id, key)) setJob({ stage: 'Preparing', progress: 0 });
+    if (bridge?.startLyricsTiming?.(id, key)) {
+      setJob({ stage: 'Preparing', progress: 0 });
+      if (state.status === 'ready') {
+        try { localStorage.setItem('spotitube-local-lyrics:' + id, JSON.stringify(state.lyrics)); } catch { /* Storage can be full. */ }
+      }
+    }
     else setJob({ stage: 'Could not start word timing. Try again after the current job finishes.', progress: 0 });
   }
   const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Waiting to resume analysis'].includes(job.stage);
@@ -371,7 +381,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   return present(
     <div className="lyrics-wrap">{header}
       <div className="lyrics-follow-bar">
-        <span className="lyrics-mode"><span className="lyrics-sync-dot" aria-hidden="true" />{following ? (lines.some((line) => line.words?.length) ? 'Word-synced lyrics' : 'Synced lyrics') : 'Browsing lyrics'}</span>
+        <span className="lyrics-mode"><span className="lyrics-sync-dot" aria-hidden="true" />{following ? timingLabel : 'Browsing lyrics'}</span>
         {!following && <button className="lyrics-resume" onClick={() => { manualUntil.current = 0; setFollowing(true); }}>Resume</button>}
       </div>
       <div className="lyrics" ref={listRef}
