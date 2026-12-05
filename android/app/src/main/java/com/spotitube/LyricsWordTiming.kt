@@ -40,6 +40,7 @@ internal object LyricsWordTiming {
         if (output.optJSONObject(0)?.isNull("time") == true) {
             anchorPlainLyrics(output, emissions, canceled)
         }
+        var previousEndFrame = 0
         for (index in 0 until output.length()) {
             if (canceled()) throw java.util.concurrent.CancellationException()
             val line = output.getJSONObject(index)
@@ -48,14 +49,14 @@ internal object LyricsWordTiming {
             val end = (index + 1 until output.length()).asSequence()
                 .map { output.getJSONObject(it).optDouble("time", start) }
                 .firstOrNull { it > start } ?: (start + 8)
-            val from = ((start - 0.25) / FRAME_SECONDS).toInt().coerceIn(0, emissions.size)
-            val to = (minOf(end + 0.25, start + 15) / FRAME_SECONDS).toInt().coerceIn(from, emissions.size)
             val words = wordPattern.findAll(line.getString("text")).toList()
             val tokenGroups = words.map { tokens(it.value) }
             if (tokenGroups.any { it.isEmpty() }) continue
-            val spans = LyricsAlignment.align(emissions.subList(from, to).toTypedArray(), tokenGroups.flatMap { it }.toIntArray(), canceled = canceled)
+            val target = tokenGroups.flatten().toIntArray()
+            val (from, spans) = alignLine(emissions, target, start, end, previousEndFrame, 0.25, canceled)
+                ?: alignLine(emissions, target, start, end, previousEndFrame, 1.5, canceled)
                 ?: continue
-            if (spans.isEmpty() || spans.map { it.meanLogProbability }.average() < -4.0) continue
+            previousEndFrame = from + spans.last().endFrame
             val text = line.getString("text")
             var cursor = 0
             val result = JSONArray()
@@ -72,6 +73,23 @@ internal object LyricsWordTiming {
             line.put("words", result)
         }
         return output
+    }
+
+    private fun alignLine(
+        emissions: List<FloatArray>,
+        tokens: IntArray,
+        start: Double,
+        end: Double,
+        previousEndFrame: Int,
+        padding: Double,
+        canceled: () -> Boolean,
+    ): Pair<Int, List<LyricsAlignment.Span>>? {
+        val from = ((start - padding) / FRAME_SECONDS).toInt().coerceIn(previousEndFrame, emissions.size)
+        val to = (minOf(end + padding, start + 15) / FRAME_SECONDS).toInt().coerceIn(from, emissions.size)
+        val spans = LyricsAlignment.align(emissions.subList(from, to).toTypedArray(), tokens, canceled = canceled)
+            ?: return null
+        if (spans.isEmpty() || spans.map { it.meanLogProbability }.average() < -4.0) return null
+        return from to spans
     }
 
     private fun anchorPlainLyrics(
