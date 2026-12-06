@@ -494,3 +494,17 @@ main > .now:has(.now-playing-cover):not(.is-open) { min-height:0; }
     display:flex; width:auto; max-width:none; margin:0; align-items:center;
   }
 }
+.compact-disclosure > summary { cursor:pointer; padding:8px 12px; border-radius:20px; background:#242824; }
+.compact-tools { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+.compact-disclosure[open] { flex-basis:100%; }
+.library-add:not([open]) { margin:0; }
+.library-add[open] form,.compact-disclosure form { margin-block:8px; }
+@media (max-width:767px) {
+  .collection-hero { align-items:center; gap:12px; padding:0 0 12px; }
+  .collection-art { flex-basis:60px; }
+  .collection-hero h1 { font-size:26px; }
+  .playlist-actions { margin-bottom:10px; }
+  .content > .hero:has(h2) { background:none; border:0; padding:0; }
+  .lyrics-fullscreen .lyrics-track small { margin-top:0; }
+  .lyrics-fullscreen .lyrics-track strong { font-size:14px; }
+}

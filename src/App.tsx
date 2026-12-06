@@ -1385,6 +1385,8 @@ export default function App() {
                 {isNative ? <button className="secondary" onClick={() => navigate('Offline')}>Downloads</button> :
                   <a href="/auth/google">Connect YouTube</a>}
               </div>}
+              <details className="compact-disclosure library-add" open={page === 'Home' || undefined}>
+                <summary>Add link</summary>
               <form onSubmit={add}>
                 <input
                   aria-label="YouTube link"
@@ -1393,11 +1395,12 @@ export default function App() {
                   onChange={(event) => setUrl(event.target.value)}
                   required
                 />
-                <button className="primary" disabled={busy}>
+                <button className="primary" disabled={busy || !url.trim()}>
                   {busy ? 'Adding…' : 'Add video'}
                 </button>
               </form>
               {error && <p role="alert">{error}</p>}
+              </details>
             </div>
           )}
           {page === 'Library' && (
@@ -1413,7 +1416,7 @@ export default function App() {
                 </div>
               )}
               {page === 'Library' && (
-                <form
+                <details className="compact-disclosure"><summary>Create playlist</summary><form
                   onSubmit={(event) => {
                     event.preventDefault();
                     if (!name.trim()) return;
@@ -1431,7 +1434,7 @@ export default function App() {
                     onChange={(event) => setName(event.target.value)}
                   />
                   <button className="primary">Create playlist</button>
-                </form>
+                </form></details>
               )}
               {playlists.map((item) => (
                 <button
@@ -1472,15 +1475,6 @@ export default function App() {
               </dialog>
             </div>
           )}
-          {isNative && page === 'My playlist' && selectedList?.source && (
-            <button className="primary" disabled={importing} onClick={() => syncPlaylist(selectedList.source!)}>
-              Refresh from YouTube
-            </button>
-          )}
-          {isNative && page === 'My playlist' && selectedList && listTracks.length > 0 &&
-            <button className="secondary" onClick={() => {
-              listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads');
-            }}>Download playlist</button>}
           {page === 'My playlist' && selectedList && (
             <div className="collection-hero">
               <div className="collection-art" aria-hidden="true">
@@ -1490,11 +1484,24 @@ export default function App() {
               <div><h1>{selectedList.name}</h1><p>{selectedList.ids.length} tracks</p></div>
             </div>
           )}
+          {page === 'My playlist' && playlistQueue.length > 0 && (
+            <div className="playlist-actions">
+              <button className="primary" onClick={() => playPlaylist(playlistQueue, false)}>
+                ▶ Play all
+              </button>
+              <button className="secondary" onClick={() => playPlaylist(playlistQueue, true)}>
+                ⤨ Shuffle play
+              </button>
+            </div>
+          )}
           {page === 'My playlist' && selectedList && (
             <div className="playlist-actions">
               {selectedList.source && <small>Linked to YouTube · {selectedList.refreshedAt
                 ? 'Refreshed ' + new Date(selectedList.refreshedAt).toLocaleString()
                 : 'Refresh date unknown'}</small>}
+              <details className="compact-disclosure">
+                <summary>Search and sort</summary>
+                <div className="compact-tools">
               <input aria-label="Search playlist" placeholder="Search playlist" value={listQuery}
                 onChange={(event) => setListQuery(event.target.value)} />
               <select aria-label="Playlist order" value={listSort} onChange={(event) => setListSort(event.target.value)}>
@@ -1503,6 +1510,29 @@ export default function App() {
                 <option value="artist">Artist</option>
                 <option value="added">Date added</option>
               </select>
+                </div>
+              </details>
+              {(selectedList.source || (isNative && listTracks.length > 0)) && <details className="compact-disclosure">
+                <summary>More</summary>
+                <div className="compact-tools">
+          {isNative && page === 'My playlist' && selectedList?.source && (
+            <button className="primary" disabled={importing} onClick={() => syncPlaylist(selectedList.source!)}>
+              Refresh from YouTube
+            </button>
+          )}
+          {isNative && page === 'My playlist' && selectedList && listTracks.length > 0 &&
+            <button className="secondary" onClick={() => {
+              listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads');
+            }}>Download playlist</button>}
+                  {selectedList.source && (
+                <button className="secondary" onClick={() => {
+                  const id = uuid();
+                  setPlaylists((items) => [...items, { id, name: selectedList.name + ' (copy)', ids: [...selectedList.ids] }]);
+                  setSelectedListId(id);
+                }}>Make editable copy</button>
+                  )}
+                </div>
+              </details>}
               <button className="secondary" onClick={() => {
                 if (editingTracks || listSelection.length) { setEditingTracks(false); setListSelection([]); }
                 else setEditingTracks(true);
@@ -1530,13 +1560,7 @@ export default function App() {
                   }}>Remove selected</button>}
                 </>
               )}
-              {selectedList.source ? (
-                <button className="secondary" onClick={() => {
-                  const id = uuid();
-                  setPlaylists((items) => [...items, { id, name: selectedList.name + ' (copy)', ids: [...selectedList.ids] }]);
-                  setSelectedListId(id);
-                }}>Make editable copy</button>
-              ) : (
+              {!selectedList.source && editingTracks && new Set(selectedList.ids).size < selectedList.ids.length && (
                 <button className="secondary" onClick={() => {
                   const ids = [...new Set(selectedList.ids)];
                   const count = selectedList.ids.length - ids.length;
@@ -1723,7 +1747,7 @@ export default function App() {
                             ? 'Sync'
                             : page}
           </h2>}
-          {playlistQueue.length > 0 && (
+          {page === 'Playlist' && playlistQueue.length > 0 && (
             <div className="playlist-actions">
               <button className="primary" onClick={() => playPlaylist(playlistQueue, false)}>
                 ▶ Play all

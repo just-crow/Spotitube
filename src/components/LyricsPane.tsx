@@ -270,6 +270,8 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     {video && <details className="lyrics-options">
       <summary>Lyrics options</summary>
       <div className="lyrics-option-controls">
+        {lines.length > 0 && <small>{timingLabel}</small>}
+        {state.status === 'ready' && state.lyrics.source && <small>{state.lyrics.source}</small>}
     {timingControl}
     {prompt && <div className="lyrics-paste" role="group" aria-label="Start word timing">
       {prompt.model && <small>The lyrics model is a 1.26 GB download and requires 1.30 GB of free space.</small>}
@@ -395,10 +397,10 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
 
   return present(
     <div className="lyrics-wrap">{header}
-      <div className="lyrics-follow-bar">
+      {!following && <div className="lyrics-follow-bar">
         <span className="lyrics-mode"><span className="lyrics-sync-dot" aria-hidden="true" />{following ? timingLabel : 'Browsing lyrics'}</span>
         {!following && <button className="lyrics-resume" onClick={() => { manualUntil.current = 0; setFollowing(true); }}>Resume</button>}
-      </div>
+      </div>}
       <div className="lyrics" ref={listRef}
         onWheel={browse}
         onTouchMove={browse}>
