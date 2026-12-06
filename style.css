@@ -470,3 +470,27 @@ main > .now:has(.now-playing-cover):not(.is-open) { min-height:0; }
   .track.queue-track .track-actions { gap:0; }
   .track.queue-track .track-actions button { min-width:32px; min-height:44px; padding-inline:3px; }
 }
+.track-play > .copy { flex:1 1 0; }
+@media (max-width:767px) {
+  .app-header nav { width:100%; gap:4px; }
+  .app-header nav button { flex:1 1 0; }
+  body:has(.search-open) .app-header .search-form { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px; }
+  .app-header .search-form select { grid-column:1/-1; justify-self:start; min-height:36px; padding-block:4px; }
+  .app-header .search-form input { width:100%; max-width:none; }
+  .app-header .search-form:has(button[aria-label="Clear search"]):has(button[type=submit]) { grid-template-columns:minmax(0,1fr) auto auto; }
+  .app-header .search-form button { padding-inline:10px; }
+  .home-page .content > h2:first-child { margin-top:4px; }
+  .content > .hero:has(h2) { padding:14px; margin-bottom:14px; }
+  .content > .hero h2 { margin:0 0 12px; }
+  .player.controls-open .track-info { display:none; }
+  .player.controls-open .controls { margin-bottom:0; }
+  .player.controls-open .extras { padding-top:0; }
+  .android-app .lyrics-fullscreen .lyrics-heading { max-height:52%; gap:8px; }
+  .lyrics-options > summary { padding-block:5px; }
+}
+@media (max-width:767px) {
+  .android-app .app-header nav { display:flex; gap:4px; }
+  .track:has(.track-menu) .track-actions, .track.queue-track .track-actions {
+    display:flex; width:auto; max-width:none; margin:0; align-items:center;
+  }
+}

@@ -67,7 +67,7 @@ export function TrackRow({
   return (
     <div className={'track' + (isPlaying ? ' is-playing' : '')}>
       <button className="track-play" onClick={onPlay}>
-        <span className="index">{isPlaying ? 'â™ª' : index + 1}</span>
+        <span className="index">{isPlaying ? '\u266a' : index + 1}</span>
         <span className="track-art" aria-hidden="true">{video.thumbnail_url &&
           <img src={video.thumbnail_url} alt="" onError={event => { event.currentTarget.hidden = true; }} />}</span>
         <span className="copy">
@@ -77,7 +77,7 @@ export function TrackRow({
         </span>
       </button>
       <div className="track-actions">
-      {icon(liked ? 'Unlike video' : 'Like video', liked ? 'â™¥' : 'â™¡', onLike, liked)}
+      {icon(liked ? 'Unlike video' : 'Like video', liked ? '\u2665' : '\u2661', onLike, liked)}
       <button ref={trigger} type="button" className="icon" aria-label={'More options for ' + video.title}
         title="More options" aria-haspopup="dialog" onClick={() => menu.current?.showModal()}>⋯</button>
       <dialog ref={menu} className="track-menu" aria-label={'Options for ' + video.title}

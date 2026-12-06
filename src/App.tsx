@@ -57,6 +57,11 @@ export default function App() {
   useEffect(() => { write('spotitube-listens', listens); }, [listens]);
   useEffect(() => { write('spotitube-added', added); }, [added]);
   const [page, navigate] = useState('Home');
+  const previousPage = useRef(page);
+  useEffect(() => {
+    if (previousPage.current !== page) window.scrollTo(0, 0);
+    previousPage.current = page;
+  }, [page]);
   const [musicSearch, setMusicSearch] = useState(() => read('spotitube-music-search', true));
   const [musicRadio, setMusicRadio] = useState(() => read('spotitube-music-radio', true));
   const [blockedVideos, setBlockedVideos] = useState<Record<string,string>>(() => read('spotitube-blocked-videos', {}));
@@ -111,6 +116,22 @@ export default function App() {
   const [removeDownload, setRemoveDownload] = useState<Video>();
   const [expanded, expand] = useState(false);
   const [editingTracks, setEditingTracks] = useState(false);
+  useEffect(() => {
+    const back = (event: Event) => {
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[open]');
+      const closeLyrics = document.querySelector<HTMLButtonElement>('.lyrics-fullscreen .lyrics-expand');
+      if (dialog) dialog.close();
+      else if (closeLyrics) closeLyrics.click();
+      else if (removeDownload) setRemoveDownload(undefined);
+      else if (blockTarget) setBlockTarget(undefined);
+      else if (expanded) expand(false);
+      else if (page !== 'Home') navigate(['My playlist', 'Playlist', 'Offline', 'Queue', 'Liked videos'].includes(page) ? 'Library' : page === 'Sync' ? 'Settings' : 'Home');
+      else return;
+      event.preventDefault();
+    };
+    window.addEventListener('spotitube-back', back);
+    return () => window.removeEventListener('spotitube-back', back);
+  }, [page, expanded, removeDownload, blockTarget]);
   useEffect(() => {
     if (!expanded) return;
     const close = (event: KeyboardEvent) => {
@@ -1456,7 +1477,7 @@ export default function App() {
               Refresh from YouTube
             </button>
           )}
-          {isNative && page === 'My playlist' && selectedList &&
+          {isNative && page === 'My playlist' && selectedList && listTracks.length > 0 &&
             <button className="secondary" onClick={() => {
               listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads');
             }}>Download playlist</button>}
@@ -1536,7 +1557,7 @@ export default function App() {
             </details>
           )}
           {isNative && page === 'Offline' && <section className="download-jobs" aria-labelledby="download-progress-title">
-            <h2 id="download-progress-title">In progress</h2>
+            <h2 id="download-progress-title">Download activity</h2>
             {!downloadJobs.some(job => job.status !== 'completed') && <p>No pending downloads.</p>}
             {downloadJobs.filter(job => job.status !== 'completed').map(job => {
               const active = ['queued', 'preparing', 'downloading'].includes(job.status);
@@ -2093,9 +2114,11 @@ export default function App() {
                 ? isNative
                   ? searchStatus || 'Enter a song or artist and tap Search.'
                   : searchMessage || 'No videos found.'
-                : page === 'Liked videos'
+                : page === 'My playlist'
+                  ? listQuery ? 'No tracks match your search.' : 'This playlist is empty. Use a track’s More menu to add it.'
+                  : page === 'Liked videos'
                   ? 'Tap the heart next to a video to save it here.'
-                  : 'Add a YouTube link from Home to build your library.'}
+                  : 'Add a YouTube link in Library to save your first track.'}
             </p>
           )}
         </section>

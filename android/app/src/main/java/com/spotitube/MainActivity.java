@@ -846,6 +846,11 @@ public final class MainActivity extends Activity {
         updates.onStart();
     }
     @Override protected void onPause() { resumed = false; super.onPause(); }
+    @Override public void onBackPressed() {
+        web.evaluateJavascript("window.dispatchEvent(new Event('spotitube-back', {cancelable:true}))",
+            unhandled -> { if ("true".equals(unhandled) && !isFinishing()) super.onBackPressed(); });
+    }
+
     @Override public void onDestroy() {
         updates.close();
         handler.removeCallbacks(poll);
