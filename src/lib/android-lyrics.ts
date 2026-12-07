@@ -27,3 +27,5 @@ export const androidLyrics: typeof android = api ? {
   lyricsTimingStorage: () => api.invoke('lyricsTimingStorage'),
   removeLyricsTimingStorage: model => api.invoke('deleteLyricsTimingStorage', { model }),
 } : android;
+
+export const hasLyricsTimingStorage = Boolean(androidLyrics?.lyricsTimingStorage);

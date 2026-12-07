@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
 import { LyricsStorageSettings } from './components/LyricsStorageSettings';
+import { hasLyricsTimingStorage } from './lib/android-lyrics';
 import { nativeAppVersion } from './lib/platform';
 import { nativeCheckUpdates } from './lib/platform';
 import { isDesktop } from './lib/platform';
@@ -38,6 +39,9 @@ import { currentSession, pullState, pushState, signIn, signOut, signUp, remember
 import { useLyrics } from './hooks/useLyrics';
 import { TrackRow } from './components/TrackRow';
 import { LyricsPane } from './components/LyricsPane';
+import { Icon } from './components/Icon';
+import { Cover, LikedCover, PlaylistCover } from './components/Cover';
+import { Modal } from './components/Modal';
 
 const SYNC_ERRORS: Record<string, string> = {
   failed: 'Google sign-in did not complete. Try Connect YouTube again.',
@@ -57,11 +61,52 @@ export default function App() {
   useEffect(() => { write('spotitube-listens', listens); }, [listens]);
   useEffect(() => { write('spotitube-added', added); }, [added]);
   const [page, navigate] = useState('Home');
+  const viewRef = useRef<HTMLElement>(null);
+  const accountMenu = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const openMenus = () => document.querySelectorAll<HTMLDetailsElement>('details.card-menu[open], details.more-menu[open]');
+    const close = (event: PointerEvent) => {
+      const target = event.target as Node;
+      const menu = accountMenu.current;
+      if (menu?.open && !menu.contains(target)) menu.open = false;
+      openMenus().forEach((details) => {
+        if (!details.contains(target)) details.open = false;
+      });
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      openMenus().forEach((details) => {
+        details.open = false;
+        details.querySelector('summary')?.focus();
+      });
+      if (accountMenu.current?.open) {
+        accountMenu.current.open = false;
+        accountMenu.current.querySelector('summary')?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', escape);
+    };
+  }, []);
+  useEffect(() => { if (accountMenu.current) accountMenu.current.open = false; }, [page]);
+  const closeAccountMenu = () => { if (accountMenu.current) accountMenu.current.open = false; };
   const previousPage = useRef(page);
   useEffect(() => {
-    if (previousPage.current !== page) window.scrollTo(0, 0);
+    if (previousPage.current !== page) {
+      window.scrollTo(0, 0);
+      viewRef.current?.scrollTo({ top: 0, behavior: 'instant' });
+    }
     previousPage.current = page;
   }, [page]);
+  const [libraryFilter, setLibraryFilter] = useState<'all' | 'playlists' | 'liked' | 'downloads'>('all');
+  const [libraryQuery, setLibraryQuery] = useState('');
+  const [librarySort, setLibrarySort] = useState<'recent' | 'title' | 'tracks'>('recent');
+  const [libraryView, setLibraryView] = useState<'grid' | 'list'>('grid');
+  const [playlistDialog, setPlaylistDialog] = useState<{ id?: string; name: string } | null>(null);
+  const [playlistToDelete, setPlaylistToDelete] = useState<Playlist | null>(null);
   const [musicSearch, setMusicSearch] = useState(() => read('spotitube-music-search', true));
   const [musicRadio, setMusicRadio] = useState(() => read('spotitube-music-radio', true));
   const [blockedVideos, setBlockedVideos] = useState<Record<string,string>>(() => read('spotitube-blocked-videos', {}));
@@ -104,6 +149,10 @@ export default function App() {
     setSearchScrollRequest((value) => value + 1);
   }
   const [query, search] = useState('');
+  const [webSearchBusy, setWebSearchBusy] = useState(false);
+  const [searchSubmitted, setSearchSubmitted] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => read('spotitube-recent-searches', []));
+  useEffect(() => { write('spotitube-recent-searches', recentSearches); }, [recentSearches]);
   const [url, setUrl] = useState('');
   const [error, fail] = useState('');
   const [busy, loading] = useState(false);
@@ -116,6 +165,8 @@ export default function App() {
   const [removeDownload, setRemoveDownload] = useState<Video>();
   const [expanded, expand] = useState(false);
   const [editingTracks, setEditingTracks] = useState(false);
+  // Leaving a page dismisses the full-screen player sheet.
+  useEffect(() => { expand(false); }, [page]);
   useEffect(() => {
     const back = (event: Event) => {
       const dialog = document.querySelector<HTMLDialogElement>('dialog[open]');
@@ -169,6 +220,18 @@ export default function App() {
     topTracks.set(item.video.id, { video: item.video, count: (topTracks.get(item.video.id)?.count ?? 0) + 1 });
   }
   const [volume, setVolume] = useState(isNative ? 100 : 80);
+  const lastVolume = useRef(volume);
+  useEffect(() => { if (volume > 0) lastVolume.current = volume; }, [volume]);
+  function applyVolume(value: number) {
+    const next = Math.max(0, Math.min(isNative ? 300 : 100, value));
+    setVolume(next);
+    if (isNative) nativeControl('volume', next);
+    else player.current?.setVolume?.(next);
+  }
+  function toggleMute() {
+    if (volume > 0) { lastVolume.current = volume; applyVolume(0); }
+    else applyVolume(lastVolume.current || 80);
+  }
   const [nativeReady, setNativeReady] = useState(false);
   const [playerError, setPlayerError] = useState('');
   const [buffered, setBuffered] = useState(0);
@@ -957,27 +1020,42 @@ export default function App() {
     }
   }
 
+  function rememberSearch(term: string) {
+    setRecentSearches((items) => [term, ...items.filter((item) => item.toLowerCase() !== term.toLowerCase())].slice(0, 8));
+  }
+
+  function runWebSearch(term: string) {
+    setWebSearchBusy(true);
+    setResults([]);
+    setSearchMessage('Searching YouTube…');
+    webSearch(term)
+      .then((found) => {
+        setResults(found);
+        setSearchMessage(found.length ? '' : 'No results found. Try a different spelling or “All videos”.');
+      })
+      .catch(() => setSearchMessage('YouTube search is unavailable. Check your connection and try again.'))
+      .finally(() => setWebSearchBusy(false));
+  }
+
+  function runSearch(term: string) {
+    const value = term.trim();
+    if (!value) return;
+    search(value);
+    setSearchSubmitted(true);
+    rememberSearch(value);
+    if (isNative) {
+      setMatches([]);
+      setSearchStatus('Searching YouTube…');
+      nativeSearch(value, ++searchRequest.current, musicSearch);
+    } else {
+      runWebSearch(value);
+    }
+  }
+
   function submitSearch(event: React.FormEvent) {
     event.preventDefault();
     showSearchResults();
-    if (!isNative || !query.trim()) return;
-    setMatches([]);
-    setSearchStatus('Searching YouTube…');
-    nativeSearch(query.trim(), ++searchRequest.current, musicSearch);
-  }
-
-  function findVideos(event: React.FormEvent) {
-    event.preventDefault();
-    showSearchResults();
-    if (!query.trim()) return;
-    setResults([]);
-    setSearchMessage('Searching YouTube…');
-    webSearch(query.trim())
-      .then((found) => {
-        setResults(found);
-        setSearchMessage(found.length ? '' : 'No results found.');
-      })
-      .catch(() => setSearchMessage('YouTube search is unavailable.'));
+    runSearch(query);
   }
 
   /* ---------- YouTube playlist import (Android) ---------- */
@@ -1146,7 +1224,7 @@ export default function App() {
         if (row?.dataset.reorderGroup !== group) return;
         const target = Number(row.dataset.reorderIndex);
         if (Number.isInteger(target)) move(index, target);
-      }}>⠿</button>;
+      }}><Icon name="drag" size={16} /></button>;
   }
   function removePlaylistRows(offsets: number[]) {
     const selected = new Set(offsets);
@@ -1162,8 +1240,12 @@ export default function App() {
   const shown =
     page === 'My playlist'
       ? listTracks
-      : isNative && page === 'Search'
-        ? matches
+      : page === 'Search'
+        ? isNative
+          ? matches
+          : searchSubmitted && query.trim()
+            ? results
+            : videos.filter((v) => (v.title + ' ' + v.author_name).toLowerCase().includes(query.trim().toLowerCase()))
         : page === 'Liked videos'
           ? videos.filter((v) => likes.includes(v.id))
           : videos.filter(
@@ -1210,18 +1292,44 @@ export default function App() {
   const downloadState = (id: string): 'idle' | 'downloading' | 'downloaded' =>
     downloads[id] ? 'downloaded' : downloading[id] !== undefined ? 'downloading' : 'idle';
 
+  function removeFromLibrary(item: Video) {
+    save((list) => list.filter((video) => video.id !== item.id));
+    like((ids) => ids.filter((id) => id !== item.id));
+    setActionMessage('Removed from your library');
+  }
+
+  function addToQueue(item: Video) {
+    const row = entry(item);
+    setQueue((items) => [...items, row]);
+    if (isNative && current) nativeEnqueue([row]);
+    setActionMessage('Added to queue');
+  }
+
+  function playNext(item: Video) {
+    const row = entry(item);
+    const index = queue.findIndex((entry) => entry.key === current?.key);
+    const at = index >= 0 ? index + 1 : queue.length;
+    const next = [...queue.slice(0, at), row, ...queue.slice(at)];
+    setQueue(next);
+    if (isNative && current && index >= 0) nativePlayQueue(next, index, time * 1000);
+    setActionMessage('Playing next');
+  }
+
   function pageRow(item: Video, index: number, list: Video[], inPlaylist = false) {
+    const currentTrack = video?.id === item.id;
     return (
       <TrackRow
         key={item.id + index}
         video={item}
         index={index}
-        isPlaying={video?.id === item.id}
+        isCurrent={currentTrack}
+        isPlaying={currentTrack && playing}
         liked={likes.includes(item.id)}
         saved={videos.some((saved) => saved.id === item.id)}
         hasPlaylists={true}
         inPlaylist={inPlaylist}
-        downloadState={isNative ? downloadState(item.id) : undefined}
+        downloadState={isNative ? downloadState(item.id) : 'idle'}
+        duration={item.duration}
         onDownload={isNative ? () => toggleDownload(item) : undefined}
         onPlay={() => playVideo(item, list, index)}
         onLike={() => favorite(item)}
@@ -1229,6 +1337,7 @@ export default function App() {
           saveVideo(item);
           setActionMessage('Saved to your library');
         }}
+        onRemoveSaved={() => removeFromLibrary(item)}
         onAddToPlaylist={() => {
           setDestination(playlists.find(playlist => !playlist.source)?.id ?? '');
           setDestinationName('');
@@ -1239,310 +1348,778 @@ export default function App() {
             ? () => removePlaylistRows([listRows[index].offset])
             : undefined
         }
-        onQueue={() => {
-          const row = entry(item);
-          setQueue((items) => [...items, row]);
-          if (isNative && current) nativeEnqueue([row]);
-          setActionMessage('Added to queue');
-        }}
+        onQueue={() => addToQueue(item)}
+        onPlayNext={() => playNext(item)}
         onRadio={() => startRadio(item)}
         onBlock={() => setBlockTarget(item)}
+        onArtist={isNative && item.channel_url ? () => goToArtist(item.channel_url) : undefined}
       />
     );
   }
 
-  return (
+  const primaryPages = ['Home', 'Search', 'Library'];
+  const isSubpage = !primaryPages.includes(page);
+  const libraryActive = ['Library', 'My playlist', 'Playlist', 'Liked videos', 'Offline', 'Queue', 'Artist', 'Settings', 'Sync'].includes(page);
+  const likedTracks = videos.filter((item) => likes.includes(item.id));
+  const totalSeconds = (items: Video[]) => items.reduce((sum, item) => sum + (item.duration || 0), 0);
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const quickTracks = Array.from(new Map([
+    ...recentVideos,
+    ...Array.from(topTracks.values()).map(({ video }) => video),
+    ...videos,
+  ].map((item) => [item.id, item])).values()).slice(0, 6);
+  const playlistFilter = (item: Playlist) => {
+    if (!item.name.toLowerCase().includes(libraryQuery.trim().toLowerCase())) return false;
+    if (libraryFilter === 'playlists') return true;
+    if (libraryFilter === 'liked' || libraryFilter === 'downloads') return false;
+    return true;
+  };
+  const sortedPlaylists = [...playlists.filter(playlistFilter)].sort((a, b) => {
+    if (librarySort === 'title') return a.name.localeCompare(b.name);
+    if (librarySort === 'tracks') return b.ids.length - a.ids.length;
+    return (b.refreshedAt ?? 0) - (a.refreshedAt ?? 0);
+  });
+  const activeJobs = downloadJobs.filter((job) => ['queued', 'preparing', 'downloading'].includes(job.status));
+  const failedJobs = downloadJobs.filter((job) => !['queued', 'preparing', 'downloading', 'completed'].includes(job.status));
+  const searchBusy = webSearchBusy || (isNative && searchStatus === 'Searching YouTube…');
+  const hasSearch = searchSubmitted && Boolean(query.trim());
+  const goBack = () => {
+    if (page === 'Sync') navigate('Settings');
+    else if (isSubpage && page !== 'Settings') navigate('Library');
+    else navigate('Home');
+  };
+  const playlistTracksFor = (item: Playlist) => videos.filter((video) => item.ids.includes(video.id));
+
+  const transport = (
     <>
-      {removeDownload && <div className="playlist-dialog-backdrop" onClick={() => setRemoveDownload(undefined)}>
-        <div className="playlist-dialog" role="dialog" aria-modal="true" aria-label="Remove download"
-          onClick={event => event.stopPropagation()}>
-          <strong>{removeDownload.title}</strong>
-          <p>Remove the offline copy from this device?</p>
-          <button className="secondary" onClick={() => setRemoveDownload(undefined)}>Cancel</button>
-          <button className="primary" onClick={() => {
+      <div className="controls">
+        <button type="button" className={'icon-button' + (shuffle ? ' is-active' : '')} aria-label={shuffle ? 'Turn shuffle off' : 'Turn shuffle on'}
+          aria-pressed={shuffle} onClick={changeShuffle}><Icon name="shuffle" size={18} /></button>
+        <button type="button" className="icon-button" aria-label="Previous track" disabled={!video}
+          onClick={() => (time > 3 ? player.current?.seekTo(0, true) : step(-1))}><Icon name="prev" size={20} /></button>
+        <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'}
+          disabled={!video || Boolean(isNative && !nativeReady)}
+          onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}>
+          <Icon name={playing ? 'pause' : 'play'} size={19} />
+        </button>
+        <button type="button" className="icon-button" aria-label="Next track" disabled={!video}
+          onClick={() => step(1)}><Icon name="next" size={20} /></button>
+        <button type="button" className={'icon-button' + (repeat ? ' is-active' : '')}
+          aria-label={['Repeat off', 'Repeat queue', 'Repeat track'][repeat]}
+          aria-pressed={Boolean(repeat)} onClick={() => setRepeat((value) => (value + 1) % 3)}>
+          <Icon name={repeat === 2 ? 'repeat-one' : 'repeat'} size={18} />
+        </button>
+      </div>
+      <div className="seek">
+        <span>{clock(time)}</span>
+        <input aria-label="Playback position" type="range" min="0" max={duration || 1}
+          value={Math.min(time, duration)} disabled={!duration}
+          onChange={(event) => seek(+event.target.value)} />
+        <span>{clock(duration)}</span>
+      </div>
+    </>
+  );
+
+  return (
+    <div className={'app' + (isNative ? ' android-app' : isDesktop ? ' desktop-app' : ' web-app') + (page === 'Search' ? ' search-open' : '')}>
+      <Modal open={Boolean(removeDownload)} onClose={() => setRemoveDownload(undefined)} title="Remove download"
+        description={removeDownload ? removeDownload.title : undefined}>
+        <p className="modal-copy">Remove the offline copy from this device? You can download it again later.</p>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={() => setRemoveDownload(undefined)}>Cancel</button>
+          <button type="button" className="danger" data-autofocus onClick={() => {
+            if (!removeDownload) return;
             nativeDeleteDownload(removeDownload.id);
             setRemoveDownload(undefined);
-          }}>Remove offline copy</button>
+            setActionMessage('Download removed');
+          }}>Remove</button>
         </div>
-      </div>}
-      {blockTarget && <div className="playlist-dialog-backdrop" onClick={() => setBlockTarget(undefined)}>
-        <div className="playlist-dialog" role="dialog" aria-modal="true" aria-label="Recommendation preferences" onClick={(event) => event.stopPropagation()}>
-          <strong>{blockTarget.title}</strong>
-          <p>Hide from search and future radio suggestions. Saved playlists stay editable.</p>
-          <button className="secondary" onClick={() => {
+      </Modal>
+
+      <Modal open={Boolean(blockTarget)} onClose={() => setBlockTarget(undefined)} title="Recommendation preferences"
+        description={blockTarget ? blockTarget.title : undefined}>
+        <p className="modal-copy">Hide this from search and future radio suggestions. Your saved playlists stay editable.</p>
+        <div className="modal-stack">
+          <button type="button" className="menu-item" onClick={() => {
+            if (!blockTarget) return;
             setBlockedVideos((items) => ({ ...items, [blockTarget.id]: blockTarget.title }));
             setMatches((items) => items.filter((item) => item.id !== blockTarget.id));
-            setBlockTarget(undefined); setActionMessage('Video blocked from recommendations');
-          }}>Don't recommend this video</button>
-          <button className="secondary" disabled={!channelKey(blockTarget)} onClick={() => {
+            setBlockTarget(undefined);
+            setActionMessage('Video hidden from recommendations');
+          }}><Icon name="close" size={18} /> Don't recommend this video</button>
+          <button type="button" className="menu-item" disabled={!blockTarget || !channelKey(blockTarget)} onClick={() => {
+            if (!blockTarget) return;
             const key = channelKey(blockTarget);
             setBlockedChannels((items) => ({ ...items, [key]: blockTarget.author_name }));
             setMatches((items) => items.filter((item) => channelKey(item) !== key));
-            setBlockTarget(undefined); setActionMessage('Channel blocked from recommendations');
-          }}>Don't recommend this channel</button>
-          <button onClick={() => setBlockTarget(undefined)}>Cancel</button>
+            setBlockTarget(undefined);
+            setActionMessage('Channel hidden from recommendations');
+          }}><Icon name="user" size={18} /> Don't recommend this channel</button>
         </div>
-      </div>}
-      {actionMessage && <div className="action-toast" role="status">{actionMessage}</div>}
+      </Modal>
+
+      <Modal open={Boolean(playlistDialog)} onClose={() => setPlaylistDialog(null)}
+        title={playlistDialog?.id ? 'Rename playlist' : 'Create playlist'}
+        description={playlistDialog?.id ? 'Give this playlist a new name.' : 'Give your playlist a name. You can add songs next.'}>
+        <form className="modal-form" onSubmit={(event) => {
+          event.preventDefault();
+          const value = playlistDialog?.name.trim();
+          if (!value) return;
+          if (playlistDialog?.id) {
+            setPlaylists((items) => items.map((item) => item.id === playlistDialog.id ? { ...item, name: value } : item));
+            setActionMessage('Playlist renamed');
+          } else {
+            const id = uuid();
+            setPlaylists((items) => [...items, { id, name: value, ids: [] }]);
+            setSelectedListId(id);
+            setActionMessage('Playlist created');
+            navigate('My playlist');
+          }
+          setPlaylistDialog(null);
+        }}>
+          <input data-autofocus aria-label="Playlist name" placeholder="My playlist" maxLength={80}
+            value={playlistDialog?.name ?? ''} onChange={(event) => setPlaylistDialog((current) =>
+              current ? { ...current, name: event.target.value } : current)} />
+          <div className="modal-actions">
+            <button type="button" className="secondary" onClick={() => setPlaylistDialog(null)}>Cancel</button>
+            <button className="primary" disabled={!playlistDialog?.name.trim()}>{playlistDialog?.id ? 'Save' : 'Create'}</button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal open={Boolean(playlistToDelete)} onClose={() => setPlaylistToDelete(null)} title="Delete playlist"
+        description={playlistToDelete ? `“${playlistToDelete.name}” will be removed from your library.` : undefined}>
+        <p className="modal-copy">This only removes the playlist. Songs stay in your library.</p>
+        <div className="modal-actions">
+          <button type="button" className="secondary" onClick={() => setPlaylistToDelete(null)}>Cancel</button>
+          <button type="button" className="danger" data-autofocus onClick={() => {
+            if (!playlistToDelete) return;
+            setPlaylists((items) => items.filter((item) => item.id !== playlistToDelete.id));
+            if (selectedListId === playlistToDelete.id) { setSelectedListId(null); navigate('Library'); }
+            setPlaylistToDelete(null);
+            setActionMessage('Playlist deleted');
+          }}>Delete playlist</button>
+        </div>
+      </Modal>
+
+      <Modal open={Boolean(pick)} onClose={() => setPick(undefined)} title="Add to playlist"
+        description={pick ? pick.title : undefined}>
+        <form className="modal-form" onSubmit={(event) => {
+          event.preventDefault();
+          if (!pick) return;
+          const existing = playlists.find((item) => item.id === destination && !item.source);
+          if (!existing && !destinationName.trim()) return;
+          if (existing?.ids.includes(pick.id)) {
+            setActionMessage('Already in ' + existing.name);
+            setPick(undefined);
+            return;
+          }
+          saveVideo(pick);
+          setPlaylists((items) => existing ? items.map((item) => item.id === existing.id
+            ? withPlaylistIds(item, [...item.ids, pick.id], Date.now()) : item)
+            : [...items, withPlaylistIds({ id: uuid(), name: destinationName.trim(), ids: [] }, [pick.id], Date.now())]);
+          setPick(undefined);
+          setActionMessage('Added to playlist');
+        }}>
+          <label className="field-label">Playlist
+            <select data-autofocus aria-label="Destination playlist" value={destination} onChange={(event) => setDestination(event.target.value)}>
+              <option value="">Create a new playlist</option>
+              {playlists.filter((item) => !item.source).map((item) => (
+                <option key={item.id} value={item.id}>{item.name}</option>
+              ))}
+            </select>
+          </label>
+          {!destination && <label className="field-label">New playlist name
+            <input aria-label="New playlist name" placeholder="My playlist" maxLength={80}
+              value={destinationName} onChange={(event) => setDestinationName(event.target.value)} required />
+          </label>}
+          <div className="modal-actions">
+            <button type="button" className="secondary" onClick={() => setPick(undefined)}>Cancel</button>
+            <button className="primary">{destination ? 'Add to playlist' : 'Create and add'}</button>
+          </div>
+        </form>
+      </Modal>
+
+      {actionMessage && <div className="action-toast" role="status"><Icon name="check" size={16} /> {actionMessage}</div>}
+
       <header className="app-header">
-        {isDesktop && <DesktopUpdates compact />}
-        <button className="brand" onClick={() => navigate('Home')}>
-          <span>◉</span> Spotitube
+        {isSubpage && <button type="button" className="icon-button header-back" aria-label="Go back" onClick={goBack}>
+          <Icon name="chevron-left" size={22} />
+        </button>}
+        <button type="button" className="brand" onClick={() => { expand(false); navigate('Home'); }}>
+          <span className="brand-mark"><Icon name="music" size={19} /></span>
+          <span className="brand-name">Spotitube</span>
         </button>
-        {isNative && downloadJobs.some((job) => ['queued','preparing','downloading'].includes(job.status)) &&
-          <button onClick={() => navigate('Offline')}>Downloads ({downloadJobs.filter((job) =>
-            ['queued','preparing','downloading'].includes(job.status)).length})</button>}
-        <button className="secondary" onClick={() => navigate('Settings')}>Settings</button>
-        <nav aria-label="Main navigation">
-          {['Home', 'Search', 'Library'].map((item) => (
-            <button
-              key={item}
-              className={page === item ? 'selected' : ''}
-              aria-current={page === item ? 'page' : undefined}
-              onClick={() => {
-                expand(false);
-                navigate(item);
-                if (item === 'Search') requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus());
-                if (item === 'Home') requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }));
-              }}
-            >
-              {item}
-            </button>
-          ))}
-        </nav>
-        <form className="search-form" onSubmit={submitSearch}>
-          {isNative && <select aria-label="Search catalog" value={musicSearch ? 'music' : 'all'} onChange={(event) => {
-            setMusicSearch(event.target.value === 'music'); searchRequest.current++; setMatches([]); setSearchStatus('');
-          }}><option value="music">Music</option><option value="all">All videos</option></select>}
+
+        <form className="search-form" role="search" onSubmit={submitSearch}>
+          <span className="search-glyph" aria-hidden="true"><Icon name="search" size={18} /></span>
           <input
-            aria-label={isNative ? 'Search YouTube' : 'Search saved videos'}
-            placeholder={isNative ? 'Search YouTube' : 'Search saved videos'}
+            aria-label={isNative ? 'Search YouTube' : 'Search songs, artists and videos'}
+            placeholder={isNative ? 'Search YouTube' : 'Search songs, artists, videos'}
             maxLength={120}
             value={query}
-            onFocus={() => navigate('Search')}
+            onFocus={() => { if (page !== 'Search') navigate('Search'); }}
             onChange={(event) => search(event.target.value)}
           />
-          {query && <button type="button" aria-label="Clear search" onClick={() => {
-            search(''); document.querySelector<HTMLInputElement>('.search-form input')?.focus();
-          }}>Clear</button>}
-          {isNative && (
-            <button type="submit" aria-label="Search YouTube">
-              Search
-            </button>
-          )}
+          {query && <button type="button" className="icon-button search-clear" aria-label="Clear search" onClick={() => {
+            search(''); setSearchSubmitted(false); setResults([]); setSearchMessage('');
+            document.querySelector<HTMLInputElement>('.search-form input')?.focus();
+          }}><Icon name="close" size={16} /></button>}
+          {isNative && <select className="search-scope" aria-label="Search catalog" value={musicSearch ? 'music' : 'all'} onChange={(event) => {
+            setMusicSearch(event.target.value === 'music');
+            searchRequest.current++;
+            setMatches([]);
+            setSearchStatus('');
+            if (query.trim()) runSearch(query);
+          }}><option value="music">Music</option><option value="all">All</option></select>}
+          <button type="submit" className="search-submit" aria-label="Search">Search</button>
         </form>
-      </header>
-      <main className={[(expanded && video) || (video && !isNative && !audioMode) ? 'expanded' : '', page === 'Home' ? 'home-page' : '', page === 'Search' ? 'search-open' : ''].join(' ')}>
-        <aside className="panel library">
-          <h2>Your library</h2>
-          {!isNative && <a href="/auth/google">Connect YouTube</a>}
-          {syncError && <p role="alert">{syncError}</p>}
-          <button className="library-link sync-link" onClick={() => navigate('Sync')}>
-            <i>⤓</i>
-            <span>
-              Sync
-              <small>{syncSession ? syncStatus || 'Signed in' : 'Sync your library'}</small>
-            </span>
-          </button>
-          {youtubePlaylists.map((item) => (
-            <button
-              key={item.id}
-              className="library-link playlist-link"
-              aria-current={page === 'Playlist' && playlist?.id === item.id ? 'page' : undefined}
-              onClick={() => {
-                setPlaylist(item);
-                navigate('Playlist');
-              }}
-            >
-              <i>♫</i>
-              <span>
-                {item.title}
-                <small>YouTube playlist</small>
-              </span>
+
+        <div className="header-actions">
+          {isNative && activeJobs.length > 0 && (
+            <button type="button" className="icon-button download-indicator" aria-label={`${activeJobs.length} downloads in progress`} onClick={() => navigate('Offline')}>
+              <Icon name="download" size={20} />
+              <span>{activeJobs.length}</span>
             </button>
-          ))}
-          <button className="library-link" onClick={() => navigate('Liked videos')}>
-            <i>♥</i>
-            <span>
-              Liked videos
-              <small>{likes.length} saved</small>
-            </span>
+          )}
+          <button type="button" className="icon-button header-settings" aria-label="Settings" title="Settings" onClick={() => navigate('Settings')}>
+            <Icon name="settings" size={20} />
           </button>
-          {isNative && <button className="library-link" onClick={() => navigate('Offline')}>Downloads</button>}
-          {playlists.map(item => (
-            <button className="library-link" key={item.id} onClick={() => {
-              setSelectedListId(item.id); navigate('My playlist');
-            }}><i aria-hidden="true">♫</i><span>{item.name}<small>{item.ids.length} tracks</small></span></button>
-          ))}
-        </aside>
-        <section className={'panel content' + (page === 'Search' ? ' search-page' : '') + (['Queue', 'Playlist', 'My playlist', 'Liked videos'].includes(page) ? ' outlined-tracks' : '')}>
-          {(page === 'Library' || (page === 'Home' && !videos.length && !resume)) && (
-            <div className="hero">
-              {page === 'Home' ? <h1>Start listening</h1> : <h2>Your library</h2>}
-              {page === 'Library' && <div className="playlist-actions">
-                <button className="secondary" onClick={() => navigate('Liked videos')}>Liked videos</button>
-                <button className="secondary" onClick={() => navigate('Queue')}>Queue</button>
-                {isNative ? <button className="secondary" onClick={() => navigate('Offline')}>Downloads</button> :
-                  <a href="/auth/google">Connect YouTube</a>}
-              </div>}
-              <details className="compact-disclosure library-add" open={page === 'Home' || undefined}>
-                <summary>Add link</summary>
-              <form onSubmit={add}>
-                <input
-                  aria-label="YouTube link"
-                  placeholder="Paste a YouTube link"
-                  value={url}
-                  onChange={(event) => setUrl(event.target.value)}
-                  required
-                />
-                <button className="primary" disabled={busy || !url.trim()}>
-                  {busy ? 'Adding…' : 'Add video'}
-                </button>
-              </form>
-              {error && <p role="alert">{error}</p>}
-              </details>
-            </div>
-          )}
-          {page === 'Library' && (
-            <div className="playlist-browser">
-              <h2>Your playlists</h2>
-              {playlists.length === 0 && (
-                <div className="playlist-empty">
-                  <p>
-                    Your favorites, in good company.
-                    <br />
-                    Create a playlist to make it yours.
-                  </p>
+          <details className="account-menu" ref={accountMenu}>
+            <summary className="avatar" aria-label="Account menu" title="Account">
+              {syncSession ? (syncSession.user.email || 'U').slice(0, 1).toUpperCase() : <Icon name="user" size={18} />}
+            </summary>
+            <div className="account-popover">
+              <div className="account-pop-head">
+                <span className="avatar avatar-large">{syncSession ? (syncSession.user.email || 'U').slice(0, 1).toUpperCase() : <Icon name="user" size={20} />}</span>
+                <div>
+                  <strong>{syncSession ? 'Signed in' : 'Guest'}</strong>
+                  <small>{syncSession?.user.email || 'Not syncing yet'}</small>
                 </div>
-              )}
-              {page === 'Library' && (
-                <details className="compact-disclosure"><summary>Create playlist</summary><form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    if (!name.trim()) return;
-                    const id = uuid();
-                    setPlaylists([...playlists, { id, name: name.trim(), ids: [] }]);
-                    setSelectedListId(id);
-                    setName('');
-                    navigate('My playlist');
-                  }}
-                >
-                  <input
-                    aria-label="Playlist name"
-                    placeholder="Playlist name"
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                  />
-                  <button className="primary">Create playlist</button>
-                </form></details>
-              )}
-              {playlists.map((item) => (
-                <button
-                  key={item.id}
-                  className="library-link"
-                  onClick={() => {
-                    setSelectedListId(item.id);
-                    navigate('My playlist');
-                  }}
-                >
-                  <i>♫</i>
-                  <span>
-                    {item.name}
-                    <small>{item.ids.length} videos</small>
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-          {(isNative || canImportSpotify) && page === 'Library' && (
-            <div className="playlist-import">
-              <button ref={importTrigger} className="secondary" onClick={() => importDialog.current?.showModal()}>
-                {importing ? 'View playlist import' : 'Import playlist'}
-              </button>
-              <dialog ref={importDialog} className="track-menu" aria-labelledby="import-title"
-                onClose={() => importTrigger.current?.focus()}>
-                <div className="track-menu-body">
-                  <h2 id="import-title">Import playlist</h2>
-                  <p>{isNative ? (canImportSpotify ? 'YouTube or Spotify playlist' : 'YouTube playlist') : 'Spotify playlist'}</p>
-                  <form onSubmit={importPlaylist}>
-                    <input aria-label="Playlist link" placeholder="Paste a playlist link" value={playlistUrl}
-                      autoFocus required onChange={event => setPlaylistUrl(event.target.value)} />
-                    <button className="primary" disabled={importing}>{importing ? 'Importing…' : 'Import'}</button>
-                  </form>
-                  {importStatus && <p role="status">{importStatus}</p>}
-                  <button type="button" className="secondary" onClick={() => importDialog.current?.close()}>Close</button>
-                </div>
-              </dialog>
-            </div>
-          )}
-          {page === 'My playlist' && selectedList && (
-            <div className="collection-hero">
-              <div className="collection-art" aria-hidden="true">
-                {listTracks.length ? listTracks.slice(0, listTracks.length >= 4 ? 4 : 1).map((item, index) =>
-                  <img key={index} src={item.thumbnail_url || undefined} alt="" />) : <span>♫</span>}
               </div>
-              <div><h1>{selectedList.name}</h1><p>{selectedList.ids.length} tracks</p></div>
+              <button type="button" onClick={() => { closeAccountMenu(); navigate('Sync'); }}><Icon name="device" size={18} /> Account &amp; sync</button>
+              <button type="button" onClick={() => { closeAccountMenu(); navigate('Settings'); }}><Icon name="settings" size={18} /> Settings</button>
+              {isNative && <button type="button" onClick={() => { closeAccountMenu(); navigate('Offline'); }}><Icon name="download" size={18} /> Downloads</button>}
+              <button type="button" onClick={() => { closeAccountMenu(); navigate('Liked videos'); }}><Icon name="heart" size={18} /> Liked Songs</button>
             </div>
-          )}
-          {page === 'My playlist' && playlistQueue.length > 0 && (
-            <div className="playlist-actions">
-              <button className="primary" onClick={() => playPlaylist(playlistQueue, false)}>
-                ▶ Play all
-              </button>
-              <button className="secondary" onClick={() => playPlaylist(playlistQueue, true)}>
-                ⤨ Shuffle play
-              </button>
+          </details>
+        </div>
+      </header>
+
+      <main className={'app-main' + (video ? ' has-track' : '') + (expanded && video ? ' now-open' : '')}>
+        <aside className="library" aria-label="Your Library">
+          <nav className="library-nav" aria-label="Browse">
+            <button type="button" className={page === 'Home' ? 'active' : ''} aria-current={page === 'Home' ? 'page' : undefined}
+              onClick={() => { expand(false); navigate('Home'); }}><Icon name="home" size={22} /> Home</button>
+            <button type="button" className={page === 'Search' ? 'active' : ''} aria-current={page === 'Search' ? 'page' : undefined}
+              onClick={() => { expand(false); navigate('Search'); requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus()); }}><Icon name="search" size={22} /> Search</button>
+            <button type="button" className={page === 'Library' ? 'active' : ''} aria-current={page === 'Library' ? 'page' : undefined}
+              onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={22} /> Library</button>
+          </nav>
+
+          <div className="library-head">
+            <h2>Your Library</h2>
+            <div className="library-head-actions">
+              <button type="button" className="icon-button" aria-label="Create playlist" title="Create playlist"
+                onClick={() => setPlaylistDialog({ name: '' })}><Icon name="plus" size={20} /></button>
+              {(isNative || canImportSpotify) && <button type="button" className="icon-button" aria-label="Import playlist" title="Import playlist"
+                onClick={() => importDialog.current?.showModal()}><Icon name="import" size={20} /></button>}
             </div>
-          )}
-          {page === 'My playlist' && selectedList && (
-            <div className="playlist-actions">
-              {selectedList.source && <small>Linked to YouTube · {selectedList.refreshedAt
-                ? 'Refreshed ' + new Date(selectedList.refreshedAt).toLocaleString()
-                : 'Refresh date unknown'}</small>}
-              <details className="compact-disclosure">
-                <summary>Search and sort</summary>
-                <div className="compact-tools">
-              <input aria-label="Search playlist" placeholder="Search playlist" value={listQuery}
-                onChange={(event) => setListQuery(event.target.value)} />
-              <select aria-label="Playlist order" value={listSort} onChange={(event) => setListSort(event.target.value)}>
-                <option value="manual">Playlist order</option>
-                <option value="title">Title</option>
-                <option value="artist">Artist</option>
-                <option value="added">Date added</option>
-              </select>
-                </div>
-              </details>
-              {(selectedList.source || (isNative && listTracks.length > 0)) && <details className="compact-disclosure">
-                <summary>More</summary>
-                <div className="compact-tools">
-          {isNative && page === 'My playlist' && selectedList?.source && (
-            <button className="primary" disabled={importing} onClick={() => syncPlaylist(selectedList.source!)}>
-              Refresh from YouTube
+          </div>
+
+          <div className="chip-row library-chips">
+            {([
+              ['all', 'All'],
+              ['playlists', 'Playlists'],
+              ['liked', 'Liked'],
+              ...(isNative ? [['downloads', 'Downloads'] as const] : []),
+            ] as const).map(([key, label]) => (
+              <button type="button" key={key} className={'chip' + (libraryFilter === key ? ' active' : '')}
+                aria-pressed={libraryFilter === key} onClick={() => setLibraryFilter(key)}>{label}</button>
+            ))}
+          </div>
+
+          <div className="library-list">
+            <button type="button" className={'library-item' + (page === 'Liked videos' ? ' active' : '')}
+              onClick={() => { setSelectedListId(null); navigate('Liked videos'); }}>
+              <LikedCover className="library-cover" />
+              <span><strong>Liked Songs</strong><small>Playlist · {likes.length} songs</small></span>
             </button>
+
+            {isNative && <button type="button" className={'library-item' + (page === 'Offline' ? ' active' : '')}
+              onClick={() => navigate('Offline')}>
+              <span className="library-cover download-cover"><Icon name="download" size={20} /></span>
+              <span><strong>Downloads</strong><small>Play offline · {offlineItems.length} songs</small></span>
+            </button>}
+
+            {sortedPlaylists.map((item) => (
+              <button type="button" key={item.id} className={'library-item' + (page === 'My playlist' && selectedListId === item.id ? ' active' : '')}
+                onClick={() => { setSelectedListId(item.id); navigate('My playlist'); }}>
+                <PlaylistCover tracks={playlistTracksFor(item)} className="library-cover" />
+                <span><strong>{item.name}</strong><small>Playlist · {item.ids.length} songs{item.source ? ' · YouTube' : ''}</small></span>
+              </button>
+            ))}
+
+            {youtubePlaylists.map((item) => (
+              <button type="button" key={item.id} className={'library-item' + (page === 'Playlist' && playlist?.id === item.id ? ' active' : '')}
+                onClick={() => { setPlaylist(item); navigate('Playlist'); }}>
+                <span className="library-cover youtube-cover"><Icon name="video" size={20} /></span>
+                <span><strong>{item.title}</strong><small>YouTube playlist</small></span>
+              </button>
+            ))}
+          </div>
+
+          <button type="button" className="library-sync" onClick={() => navigate('Sync')}>
+            <span className={'library-sync-icon' + (syncSession ? ' is-synced' : '')}><Icon name={syncSession ? 'check' : 'device'} size={17} /></span>
+            <span><strong>{syncSession ? 'Library synced' : 'Sync your library'}</strong><small>{syncSession ? syncStatus || 'Up to date' : 'Likes, playlists and history'}</small></span>
+          </button>
+        </aside>
+
+        <section ref={viewRef} className={'content page-' + page.replace(/\s+/g, '-').toLowerCase()}>
+          {page === 'Home' && (
+            <div className="view home-view">
+              <header className="home-greeting">
+                <h1>{greeting}</h1>
+                <p>Pick up where you left off or find something new.</p>
+              </header>
+
+              {resume && !video && (
+                <div className="resume-card">
+                  <Cover src={resume.thumbnail_url} className="resume-art" />
+                  <div className="resume-copy">
+                    <small>Continue listening</small>
+                    <strong>{resume.title}</strong>
+                    <span>{resume.author_name} · {clock(resume.time)} in</span>
+                  </div>
+                  <button type="button" className="primary" onClick={() => {
+                    const item = { id: resume.id, title: resume.title, author_name: resume.author_name, thumbnail_url: resume.thumbnail_url };
+                    playVideo(item, [item]);
+                    setResume(null);
+                    window.setTimeout(() => seek(resume.time), 1500);
+                  }}><Icon name="play" size={16} /> Resume</button>
+                  <button type="button" className="icon-button resume-dismiss" aria-label="Dismiss" onClick={() => setResume(null)}><Icon name="close" size={16} /></button>
+                </div>
+              )}
+
+              {quickTracks.length > 0 && (
+                <div className="quick-grid">
+                  {quickTracks.map((item) => (
+                    <button type="button" key={item.id} className="quick-tile" onClick={() => playVideo(item, quickTracks)}>
+                      <Cover src={item.thumbnail_url} className="quick-art" rounded="sm" />
+                      <span className="quick-copy"><strong>{item.title}</strong><small>{item.author_name}</small></span>
+                      <span className="quick-play"><Icon name="play" size={16} /></span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {!videos.length && !quickTracks.length && (
+                <section className="onboarding">
+                  <span className="onboarding-icon"><Icon name="music" size={26} /></span>
+                  <h2>Build your first playlist</h2>
+                  <p>Paste a YouTube link to save a song, or import a playlist from YouTube or Spotify.</p>
+                  <form onSubmit={add}>
+                    <input aria-label="YouTube link" placeholder="Paste a YouTube link" value={url}
+                      onChange={(event) => setUrl(event.target.value)} required />
+                    <button className="primary" disabled={busy || !url.trim()}>{busy ? 'Adding…' : 'Add song'}</button>
+                  </form>
+                  {error && <p role="alert">{error}</p>}
+                  {(isNative || canImportSpotify) && <button type="button" className="secondary" onClick={() => importDialog.current?.showModal()}>
+                    <Icon name="import" size={16} /> Import a playlist
+                  </button>}
+                </section>
+              )}
+
+              {recentVideos.length > 0 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Recently played</h2></div>
+                  <div className="shelf-grid">
+                    {recentVideos.slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, recentVideos)}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {topTracks.size > 0 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Most played this month</h2></div>
+                  <div className="shelf-grid">
+                    {Array.from(topTracks.values()).sort((a, b) => b.count - a.count).slice(0, 8).map(({ video: item }) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, [item])}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {videos.length > 0 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Recently added</h2><button type="button" className="text-link" onClick={() => navigate('Library')}>Show all</button></div>
+                  <div className="shelf-grid">
+                    {videos.filter((item) => added[item.id]).sort((a, b) => added[b.id] - added[a.id]).slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, videos)}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {playlists.length > 0 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Your playlists</h2><button type="button" className="text-link" onClick={() => navigate('Library')}>Show all</button></div>
+                  <div className="shelf-grid">
+                    {playlists.slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => { setSelectedListId(item.id); navigate('My playlist'); }}>
+                        <PlaylistCover tracks={playlistTracksFor(item)} className="media-art" />
+                        <strong>{item.name}</strong><small>{item.ids.length} songs</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {isNative && playlists.some((item) => item.ids.includes(resumeLists[item.id]?.videoId)) && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Continue your playlists</h2></div>
+                  <div className="chip-row">
+                    {playlists.filter((item) => item.ids.includes(resumeLists[item.id]?.videoId)).map((item) => (
+                      <button type="button" className="chip" key={item.id} onClick={() => {
+                        const saved = resumeLists[item.id];
+                        const rows = item.ids.flatMap((id) => {
+                          const track = videos.find((candidate) => candidate.id === id);
+                          return track ? [entry(track)] : [];
+                        });
+                        const index = rows.findIndex((row) => row.video.id === saved.videoId);
+                        if (index >= 0) playEntries(rows, index, saved.seconds, item.id);
+                      }}><Icon name="play" size={13} /> {item.name}</button>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
           )}
-          {isNative && page === 'My playlist' && selectedList && listTracks.length > 0 &&
-            <button className="secondary" onClick={() => {
-              listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads');
-            }}>Download playlist</button>}
-                  {selectedList.source && (
-                <button className="secondary" onClick={() => {
-                  const id = uuid();
-                  setPlaylists((items) => [...items, { id, name: selectedList.name + ' (copy)', ids: [...selectedList.ids] }]);
-                  setSelectedListId(id);
-                }}>Make editable copy</button>
+
+          {page === 'Search' && (
+            <div className="view search-view">
+              <div className="page-head search-head">
+                <h1>Search</h1>
+                {isNative && (
+                  <div className="segmented" role="group" aria-label="Search catalog">
+                    <button type="button" className={musicSearch ? 'active' : ''} aria-pressed={musicSearch} onClick={() => {
+                      setMusicSearch(true); searchRequest.current++; setMatches([]); setSearchStatus('');
+                      if (query.trim()) runSearch(query);
+                    }}>Music</button>
+                    <button type="button" className={!musicSearch ? 'active' : ''} aria-pressed={!musicSearch} onClick={() => {
+                      setMusicSearch(false); searchRequest.current++; setMatches([]); setSearchStatus('');
+                      if (query.trim()) runSearch(query);
+                    }}>All videos</button>
+                  </div>
+                )}
+              </div>
+
+              {!hasSearch && !query.trim() ? (
+                <div className="search-idle">
+                  {recentSearches.length > 0 && (
+                    <section>
+                      <div className="shelf-head"><h2>Recent searches</h2><button type="button" className="text-link" onClick={() => setRecentSearches([])}>Clear</button></div>
+                      <div className="chip-row">
+                        {recentSearches.map((term) => (
+                          <button type="button" className="chip chip-search" key={term} onClick={() => runSearch(term)}>
+                            <Icon name="search" size={14} /> {term}
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                  <section>
+                    <h2>Browse your library</h2>
+                    <div className="shelf-grid browse-grid">
+                      <button type="button" className="browse-card browse-green" onClick={() => navigate('Liked videos')}>
+                        <strong>Liked Songs</strong><small>{likes.length} songs</small><Icon name="heart-filled" size={44} />
+                      </button>
+                      {isNative && <button type="button" className="browse-card browse-blue" onClick={() => navigate('Offline')}>
+                        <strong>Downloads</strong><small>{offlineItems.length} offline</small><Icon name="downloaded" size={44} />
+                      </button>}
+                      <button type="button" className="browse-card browse-orange" onClick={() => navigate('Library')}>
+                        <strong>Your Library</strong><small>{videos.length} songs</small><Icon name="library" size={44} />
+                      </button>
+                      <button type="button" className="browse-card browse-purple" onClick={() => navigate('Queue')}>
+                        <strong>Queue</strong><small>{queue.length} tracks</small><Icon name="queue" size={44} />
+                      </button>
+                    </div>
+                  </section>
+                  {!isNative && <p className="search-hint">Search YouTube for any song, artist or video. Press Enter to start.</p>}
+                </div>
+              ) : (
+                <div className="search-results">
+                  <div className="search-summary" ref={searchResultsHeading}>
+                    <h2>{searchBusy ? 'Searching…' : hasSearch ? `Results for “${query.trim()}”` : 'From your library'}</h2>
+                    <span>{shown.length} {shown.length === 1 ? 'track' : 'tracks'}</span>
+                  </div>
+
+                  {searchBusy && (
+                    <div className="skeleton-list" aria-hidden="true">
+                      {[0, 1, 2, 3, 4].map((row) => <div className="skeleton-row" key={row}><i /><span><b /><em /></span></div>)}
+                    </div>
+                  )}
+
+                  {!searchBusy && shown.length > 0 && shown.map((item, index) => pageRow(item, index, shown))}
+
+                  {!searchBusy && !shown.length && (
+                    <div className="empty-state">
+                      <span className="empty-icon"><Icon name="search" size={24} /></span>
+                      <h2>{isNative ? searchStatus || 'No matching videos' : searchMessage || 'No results found'}</h2>
+                      <p>{isNative ? 'Try a different spelling or switch to All videos.' : 'Try another spelling, or switch to All videos on Android.'}</p>
+                      {query.trim() && !isNative && <button type="button" className="secondary" onClick={() => runWebSearch(query)}>Try again</button>}
+                    </div>
+                  )}
+
+                  {!isNative && !searchMessage && !searchBusy && !shown.length && !hasSearch && query.trim() && (
+                    <p className="search-hint">Press Enter to search YouTube.</p>
                   )}
                 </div>
-              </details>}
-              <button className="secondary" onClick={() => {
-                if (editingTracks || listSelection.length) { setEditingTracks(false); setListSelection([]); }
-                else setEditingTracks(true);
-              }}>{editingTracks || listSelection.length ? 'Done' : selectedList.source ? 'Select tracks' : 'Edit playlist'}</button>
+              )}
+            </div>
+          )}
+
+          {page === 'Library' && (
+            <div className="view library-view">
+              <div className="page-head">
+                <h1>Your Library</h1>
+                <div className="page-head-actions">
+                  <button type="button" className="secondary" onClick={() => setPlaylistDialog({ name: '' })}><Icon name="plus" size={17} /> Create</button>
+                  {(isNative || canImportSpotify) && <button type="button" className="secondary" onClick={() => importDialog.current?.showModal()}><Icon name="import" size={17} /> Import</button>}
+                </div>
+              </div>
+
+              <div className="library-toolbar">
+                <div className="chip-row">
+                  {([
+                    ['all', 'All'],
+                    ['playlists', 'Playlists'],
+                    ['liked', 'Liked'],
+                    ...(isNative ? [['downloads', 'Downloads'] as const] : []),
+                  ] as const).map(([key, label]) => (
+                    <button type="button" key={key} className={'chip' + (libraryFilter === key ? ' active' : '')}
+                      aria-pressed={libraryFilter === key} onClick={() => setLibraryFilter(key)}>{label}</button>
+                  ))}
+                </div>
+                <div className="toolbar-right">
+                  <input className="library-search" aria-label="Filter your library" placeholder="Filter library"
+                    value={libraryQuery} onChange={(event) => setLibraryQuery(event.target.value)} />
+                  <label className="sort-control"><Icon name="sort" size={16} />
+                    <select aria-label="Sort library" value={librarySort} onChange={(event) => setLibrarySort(event.target.value as 'recent' | 'title' | 'tracks')}>
+                      <option value="recent">Recent</option><option value="title">Title</option><option value="tracks">Tracks</option>
+                    </select>
+                  </label>
+                  <div className="view-toggle" role="group" aria-label="Library layout">
+                    <button type="button" className={libraryView === 'grid' ? 'active' : ''} aria-pressed={libraryView === 'grid'} aria-label="Grid view" onClick={() => setLibraryView('grid')}><Icon name="grid" size={18} /></button>
+                    <button type="button" className={libraryView === 'list' ? 'active' : ''} aria-pressed={libraryView === 'list'} aria-label="List view" onClick={() => setLibraryView('list')}><Icon name="list" size={18} /></button>
+                  </div>
+                </div>
+              </div>
+
+              {error && <p role="alert" className="form-error">{error}</p>}
+
+              {libraryFilter === 'liked' ? (
+                likedTracks.length ? likedTracks.map((item, index) => pageRow(item, index, likedTracks)) : (
+                  <div className="empty-state"><span className="empty-icon"><Icon name="heart" size={24} /></span><h2>No liked songs yet</h2><p>Tap the heart on any song to save it here.</p></div>
+                )
+              ) : libraryFilter === 'downloads' ? (
+                offlineItems.length ? offlineItems.map((item) => (
+                  <div className="download-row" key={item.id}>
+                    <Cover src={item.thumbnail_url} className="row-art" rounded="sm" />
+                    <span className="row-copy"><strong>{item.title}</strong><small>{item.author_name} · {(item.size / 1048576).toFixed(1)} MB</small></span>
+                    <button type="button" className="icon-button" aria-label={'Remove download of ' + item.title}
+                      onClick={() => setRemoveDownload({ id: item.id, title: item.title, author_name: item.author_name, thumbnail_url: item.thumbnail_url })}><Icon name="trash" size={18} /></button>
+                  </div>
+                )) : <div className="empty-state"><span className="empty-icon"><Icon name="download" size={24} /></span><h2>No downloads yet</h2><p>Open a song's menu to save it for offline listening.</p></div>
+              ) : sortedPlaylists.length || youtubePlaylists.length || likedTracks.length ? (
+                libraryView === 'grid' ? (
+                  <div className="library-grid">
+                    <button type="button" className="media-card" onClick={() => navigate('Liked videos')}>
+                      <LikedCover className="media-art" />
+                      <strong>Liked Songs</strong><small>Playlist · {likes.length} songs</small>
+                      <span className="card-play"><Icon name="play" size={18} /></span>
+                    </button>
+                    {isNative && (
+                      <button type="button" className="media-card" onClick={() => navigate('Offline')}>
+                        <span className="media-art download-cover"><Icon name="download" size={34} /></span>
+                        <strong>Downloads</strong><small>{offlineItems.length} songs offline</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    )}
+                    {sortedPlaylists.map((item) => (
+                      <div className="media-card-wrap" key={item.id}>
+                        <button type="button" className="media-card" onClick={() => { setSelectedListId(item.id); navigate('My playlist'); }}>
+                          <PlaylistCover tracks={playlistTracksFor(item)} className="media-art" />
+                          <strong>{item.name}</strong><small>Playlist · {item.ids.length} songs</small>
+                          <span className="card-play"><Icon name="play" size={18} /></span>
+                        </button>
+                        <details className="card-menu" onClick={(event) => {
+                          if ((event.target as HTMLElement).closest('button')) event.currentTarget.open = false;
+                        }}>
+                          <summary className="icon-button" aria-label={'Options for ' + item.name}><Icon name="more" size={18} /></summary>
+                          <div className="card-menu-pop">
+                            <button type="button" onClick={() => setPlaylistDialog({ id: item.id, name: item.name })}><Icon name="edit" size={16} /> Rename</button>
+                            {!item.source && <button type="button" className="is-danger" onClick={() => setPlaylistToDelete(item)}><Icon name="trash" size={16} /> Delete</button>}
+                          </div>
+                        </details>
+                      </div>
+                    ))}
+                    {youtubePlaylists.map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => { setPlaylist(item); navigate('Playlist'); }}>
+                        <span className="media-art youtube-cover"><Icon name="video" size={34} /></span>
+                        <strong>{item.title}</strong><small>YouTube playlist</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="library-rows">
+                    <button type="button" className="library-row" onClick={() => navigate('Liked videos')}>
+                      <LikedCover className="row-art" /><span className="row-copy"><strong>Liked Songs</strong><small>Playlist · {likes.length} songs</small></span><Icon name="chevron-right" size={18} />
+                    </button>
+                    {sortedPlaylists.map((item) => (
+                      <button type="button" key={item.id} className="library-row" onClick={() => { setSelectedListId(item.id); navigate('My playlist'); }}>
+                        <PlaylistCover tracks={playlistTracksFor(item)} className="row-art" />
+                        <span className="row-copy"><strong>{item.name}</strong><small>Playlist · {item.ids.length} songs</small></span>
+                        <Icon name="chevron-right" size={18} />
+                      </button>
+                    ))}
+                    {youtubePlaylists.map((item) => (
+                      <button type="button" key={item.id} className="library-row" onClick={() => { setPlaylist(item); navigate('Playlist'); }}>
+                        <span className="row-art youtube-cover"><Icon name="video" size={20} /></span>
+                        <span className="row-copy"><strong>{item.title}</strong><small>YouTube playlist</small></span>
+                        <Icon name="chevron-right" size={18} />
+                      </button>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div className="empty-state">
+                  <span className="empty-icon"><Icon name="library" size={24} /></span>
+                  <h2>Your library is empty</h2>
+                  <p>Create a playlist, add a YouTube link, or like a song to get started.</p>
+                  <div className="empty-actions">
+                    <button type="button" className="primary" onClick={() => setPlaylistDialog({ name: '' })}><Icon name="plus" size={16} /> Create playlist</button>
+                    {(isNative || canImportSpotify) && <button type="button" className="secondary" onClick={() => importDialog.current?.showModal()}><Icon name="import" size={16} /> Import</button>}
+                  </div>
+                  <form className="empty-add" onSubmit={add}>
+                    <input aria-label="YouTube link" placeholder="Paste a YouTube link" value={url} onChange={(event) => setUrl(event.target.value)} required />
+                    <button className="secondary" disabled={busy || !url.trim()}>{busy ? 'Adding…' : 'Add song'}</button>
+                  </form>
+                </div>
+              )}
+
+              {(isNative || canImportSpotify) && (
+                <dialog ref={importDialog} className="modal import-modal" aria-labelledby="import-title"
+                  onClose={() => importTrigger.current?.focus()}>
+                  <div className="modal-sheet">
+                    <span className="sheet-handle" aria-hidden="true" />
+                    <header className="modal-head">
+                      <div><h2 id="import-title">Import playlist</h2>
+                        <p>{isNative ? (canImportSpotify ? 'YouTube or Spotify playlist' : 'YouTube playlist') : 'Spotify playlist'}</p></div>
+                      <button type="button" className="icon-button" aria-label="Close" onClick={() => importDialog.current?.close()}><Icon name="close" size={18} /></button>
+                    </header>
+                    <form className="modal-form" onSubmit={importPlaylist}>
+                      <input data-autofocus aria-label="Playlist link" placeholder="Paste a playlist link" value={playlistUrl}
+                        required onChange={(event) => setPlaylistUrl(event.target.value)} />
+                      <div className="modal-actions">
+                        <button type="button" className="secondary" onClick={() => importDialog.current?.close()}>Cancel</button>
+                        <button className="primary" disabled={importing}>{importing ? 'Importing…' : 'Import'}</button>
+                      </div>
+                    </form>
+                    {importStatus && <p role="status" className="import-status">{importStatus}</p>}
+                  </div>
+                </dialog>
+              )}
+
+              {spotifyMissed.length > 0 && (page === 'Library' || page === 'My playlist') && (
+                <details className="missed-list">
+                  <summary>Unmatched songs ({spotifyMissed.length})</summary>
+                  <ul>{spotifyMissed.map((title, index) => <li key={index}>{title}</li>)}</ul>
+                </details>
+              )}
+            </div>
+          )}
+
+          {page === 'My playlist' && selectedList && (
+            <div className="view collection-view">
+              <header className="collection-hero">
+                <PlaylistCover tracks={listTracks} className="collection-art" />
+                <div className="collection-copy">
+                  <span className="collection-type">{selectedList.source ? 'YouTube playlist' : 'Playlist'}</span>
+                  <h1>{selectedList.name}</h1>
+                  <p>{selectedList.ids.length} songs{totalSeconds(listTracks) ? ` · ${clock(totalSeconds(listTracks))}` : ''}{selectedList.source ? ' · Linked to YouTube' : ''}</p>
+                </div>
+              </header>
+
+              {playlistQueue.length > 0 && (
+                <div className="collection-actions">
+                  <button type="button" className="play-fab" aria-label="Play playlist" onClick={() => playPlaylist(playlistQueue, false)}><Icon name="play" size={22} /></button>
+                  <button type="button" className="play-fab secondary-fab" aria-label="Shuffle playlist" onClick={() => playPlaylist(playlistQueue, true)}><Icon name="shuffle" size={20} /></button>
+                  {isNative && <button type="button" className="icon-button" aria-label="Download playlist" title="Download playlist"
+                    onClick={() => { listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads'); }}><Icon name="download" size={20} /></button>}
+                  <details className="more-menu" onClick={(event) => {
+                    if ((event.target as HTMLElement).closest('button')) event.currentTarget.open = false;
+                  }}>
+                    <summary className="icon-button" aria-label="Playlist options"><Icon name="more" size={20} /></summary>
+                    <div className="more-pop">
+                      {!selectedList.source && <button type="button" onClick={() => setPlaylistDialog({ id: selectedList.id, name: selectedList.name })}><Icon name="edit" size={16} /> Rename playlist</button>}
+                      {isNative && selectedList.source && <button type="button" disabled={importing} onClick={() => syncPlaylist(selectedList.source!)}><Icon name="repeat" size={16} /> Refresh from YouTube</button>}
+                      {selectedList.source && <button type="button" onClick={() => {
+                        const id = uuid();
+                        setPlaylists((items) => [...items, { id, name: selectedList.name + ' (copy)', ids: [...selectedList.ids] }]);
+                        setSelectedListId(id);
+                        setActionMessage('Editable copy created');
+                      }}><Icon name="import" size={16} /> Make editable copy</button>}
+                      {!selectedList.source && <button type="button" className="is-danger" onClick={() => setPlaylistToDelete(selectedList)}><Icon name="trash" size={16} /> Delete playlist</button>}
+                    </div>
+                  </details>
+                </div>
+              )}
+
+              {selectedList.source && <p className="collection-note">Linked to YouTube · {selectedList.refreshedAt
+                ? 'Refreshed ' + new Date(selectedList.refreshedAt).toLocaleString()
+                : 'Refresh date unknown'}</p>}
+
+              <div className="collection-toolbar">
+                <h2>Tracks</h2>
+                <input aria-label="Search playlist" placeholder="Search in playlist" value={listQuery}
+                  onChange={(event) => setListQuery(event.target.value)} />
+                <label className="sort-control"><Icon name="sort" size={16} />
+                  <select aria-label="Playlist order" value={listSort} onChange={(event) => setListSort(event.target.value)}>
+                    <option value="manual">Custom order</option><option value="title">Title</option>
+                    <option value="artist">Artist</option><option value="added">Date added</option>
+                  </select>
+                </label>
+                <button type="button" className="secondary" onClick={() => {
+                  if (editingTracks || listSelection.length) { setEditingTracks(false); setListSelection([]); }
+                  else setEditingTracks(true);
+                }}>{editingTracks || listSelection.length ? 'Done' : 'Edit'}</button>
+              </div>
+
               {listSelection.length > 0 && (
-                <>
-                  {isNative && <button className="secondary" onClick={() => {
+                <div className="bulk-bar">
+                  <strong>{listSelection.length} selected</strong>
+                  {isNative && <button type="button" className="secondary" onClick={() => {
                     listRows.filter(({ offset }) => listSelection.includes(offset)).forEach(({ video }) => nativeDownload(video));
                     setActionMessage('Selected songs added to downloads');
-                  }}>Download selected</button>}
+                  }}><Icon name="download" size={15} /> Download</button>}
                   <select aria-label="Add selected to playlist" value="" onChange={(event) => {
                     const destinationId = event.target.value;
                     if (!destinationId) return;
@@ -1550,663 +2127,496 @@ export default function App() {
                     setPlaylists((items) => items.map((item) => item.id === destinationId && !item.source
                       ? withPlaylistIds(item, [...item.ids, ...ids], Date.now()) : item));
                     setListSelection([]);
+                    setActionMessage('Added to playlist');
                   }}>
-                    <option value="">Add {listSelection.length} selected to…</option>
+                    <option value="">Add to playlist…</option>
                     {playlists.filter((item) => !item.source && item.id !== selectedListId).map((item) =>
                       <option key={item.id} value={item.id}>{item.name}</option>)}
                   </select>
-                  {!selectedList.source && <button className="secondary" onClick={() => {
-                    if (window.confirm('Remove ' + listSelection.length + ' selected entries?')) removePlaylistRows(listSelection);
-                  }}>Remove selected</button>}
-                </>
+                  {!selectedList.source && <button type="button" className="danger" onClick={() => {
+                    if (window.confirm('Remove ' + listSelection.length + ' selected entries?')) {
+                      removePlaylistRows(listSelection);
+                      setListSelection([]);
+                    }
+                  }}><Icon name="trash" size={15} /> Remove</button>}
+                  <button type="button" className="text-link" onClick={() => setListSelection([])}>Clear</button>
+                </div>
               )}
+
               {!selectedList.source && editingTracks && new Set(selectedList.ids).size < selectedList.ids.length && (
-                <button className="secondary" onClick={() => {
-                  const ids = [...new Set(selectedList.ids)];
-                  const count = selectedList.ids.length - ids.length;
-                  if (count && window.confirm('Remove ' + count + ' duplicate entries?')) {
-                    setPlaylists((items) => items.map((item) => item.id === selectedList.id ? withPlaylistIds(item, ids) : item));
-                  }
-                }} disabled={new Set(selectedList.ids).size === selectedList.ids.length}>Remove duplicates</button>
+                <div className="collection-notice">
+                  <span>This playlist has duplicate entries.</span>
+                  <button type="button" className="text-link" onClick={() => {
+                    const ids = [...new Set(selectedList.ids)];
+                    const count = selectedList.ids.length - ids.length;
+                    if (count && window.confirm('Remove ' + count + ' duplicate entries?')) {
+                      setPlaylists((items) => items.map((item) => item.id === selectedList.id ? withPlaylistIds(item, ids) : item));
+                    }
+                  }}>Remove duplicates</button>
+                </div>
+              )}
+
+              {importStatus && <p role="status" className="import-status">{importStatus}</p>}
+
+              {listTracks.length ? listTracks.map((item, index) => (
+                page === 'My playlist' ? (
+                  <div className={'playlist-select-row' + (editingTracks || listSelection.length ? ' selecting' : '')} key={listRows[index].row.key}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0 || !(event.target as HTMLElement).closest('.track-play')) return;
+                      cancelSelectionHold();
+                      suppressSelectionClick.current = false;
+                      selectionStart.current = { x: event.clientX, y: event.clientY };
+                      selectionHold.current = setTimeout(() => {
+                        suppressSelectionClick.current = true;
+                        setListSelection((items) => items.includes(listRows[index].offset)
+                          ? items : [...items, listRows[index].offset]);
+                      }, 500);
+                    }}
+                    onPointerMove={(event) => {
+                      if (Math.hypot(event.clientX - selectionStart.current.x, event.clientY - selectionStart.current.y) > 10) cancelSelectionHold();
+                    }}
+                    onPointerUp={cancelSelectionHold}
+                    onPointerCancel={cancelSelectionHold}
+                    onContextMenu={(event) => event.preventDefault()}
+                    onClickCapture={(event) => {
+                      if (!(event.target as HTMLElement).closest('.track-play')) return;
+                      if (suppressSelectionClick.current) {
+                        suppressSelectionClick.current = false;
+                        event.preventDefault();
+                        event.stopPropagation();
+                      } else if (editingTracks || listSelection.length) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const offset = listRows[index].offset;
+                        setListSelection((items) => items.includes(offset)
+                          ? items.filter((value) => value !== offset) : [...items, offset]);
+                      }
+                    }}
+                    data-reorder-group="playlist" data-reorder-index={listRows[index].offset}>
+                    {(editingTracks || listSelection.length > 0) && (
+                      <div className="row-edit">
+                        <input type="checkbox" aria-label={'Select ' + item.title}
+                          checked={listSelection.includes(listRows[index].offset)}
+                          onChange={(event) => {
+                            const offset = listRows[index].offset;
+                            setListSelection((items) => event.target.checked
+                              ? [...items, offset] : items.filter((value) => value !== offset));
+                          }} />
+                        {!selectedList.source && !listQuery && listSort === 'manual' && (
+                          <>
+                            {dragHandle('playlist', listRows[index].offset, movePlaylistRow)}
+                            <button type="button" className="icon-button" aria-label="Move playlist entry up" disabled={index === 0}
+                              onClick={() => movePlaylistRow(listRows[index].offset, listRows[index - 1].offset)}><Icon name="chevron-down" size={16} className="flip-y" /></button>
+                            <button type="button" className="icon-button" aria-label="Move playlist entry down" disabled={index === listRows.length - 1}
+                              onClick={() => movePlaylistRow(listRows[index].offset, listRows[index + 1].offset)}><Icon name="chevron-down" size={16} /></button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {pageRow(item, index, shown, !selectedList.source)}
+                  </div>
+                ) : pageRow(item, index, shown)
+              )) : (
+                <div className="empty-state">
+                  <span className="empty-icon"><Icon name="music" size={24} /></span>
+                  <h2>{listQuery ? 'No tracks match' : 'This playlist is empty'}</h2>
+                  <p>{listQuery ? 'Try a different search.' : 'Use a song\'s More menu to add it to this playlist.'}</p>
+                </div>
               )}
             </div>
           )}
-          {(isNative || canImportSpotify) && (page === 'Library' || page === 'My playlist') && importStatus && (
-            <p role="status">{importStatus}</p>
-          )}
-          {(page === 'Library' || page === 'My playlist') && spotifyMissed.length > 0 && (
-            <details>
-              <summary>Unmatched songs ({spotifyMissed.length})</summary>
-              <ul>{spotifyMissed.map((title, index) => <li key={index}>{title}</li>)}</ul>
-            </details>
-          )}
-          {isNative && page === 'Offline' && <section className="download-jobs" aria-labelledby="download-progress-title">
-            <h2 id="download-progress-title">Download activity</h2>
-            {!downloadJobs.some(job => job.status !== 'completed') && <p>No pending downloads.</p>}
-            {downloadJobs.filter(job => job.status !== 'completed').map(job => {
-              const active = ['queued', 'preparing', 'downloading'].includes(job.status);
-              const percent = job.total > 0 ? Math.min(100, Math.floor(job.received / job.total * 100)) : undefined;
-              return <div className="download-job" key={job.id}>
-                <span className="track-art">{job.thumbnail_url && <img src={job.thumbnail_url} alt="" />}</span>
-                <div><strong>{job.title}</strong><small>{job.author_name}</small>
-                  <p>{job.status} · {(job.received / 1048576).toFixed(1)} MB
-                    {percent !== undefined && <> / {(job.total / 1048576).toFixed(1)} MB · {percent}%</>}</p>
-                  {active && <progress aria-label={'Download progress for ' + job.title}
-                    max={job.total > 0 ? job.total : 1} value={percent === undefined ? undefined : Math.min(job.total, job.received)} />}
+
+          {page === 'Liked videos' && (
+            <div className="view collection-view">
+              <header className="collection-hero liked-hero">
+                <LikedCover className="collection-art" />
+                <div className="collection-copy">
+                  <span className="collection-type">Playlist</span>
+                  <h1>Liked Songs</h1>
+                  <p>{likedTracks.length} songs{totalSeconds(likedTracks) ? ` · ${clock(totalSeconds(likedTracks))}` : ''}</p>
                 </div>
-                {active ? <button className="secondary" aria-label={'Cancel download of ' + job.title}
-                  onClick={() => nativeCancelDownload(job.id)}>Cancel</button> :
-                  <button className="secondary" aria-label={'Retry download of ' + job.title}
-                    onClick={() => nativeRetryDownload(job.id)}>Retry</button>}
-              </div>;
-            })}
-          </section>}
-          {pick && (
-            <div className="playlist-dialog-backdrop" onClick={() => setPick(undefined)}>
-            <form role="dialog" aria-modal="true" aria-label="Add to playlist" className="playlist-dialog"
-              onClick={(event) => event.stopPropagation()}
-              onSubmit={(event) => {
-                event.preventDefault();
-                const existing = playlists.find(item => item.id === destination && !item.source);
-                if (!existing && !destinationName.trim()) return;
-                if (existing?.ids.includes(pick.id)) {
-                  setActionMessage('Already in ' + existing.name);
-                  setPick(undefined);
-                  return;
-                }
-                saveVideo(pick);
-                setPlaylists(items => existing ? items.map(item => item.id === existing.id
-                  ? withPlaylistIds(item, [...item.ids, pick.id], Date.now()) : item)
-                  : [...items, withPlaylistIds({ id: uuid(), name: destinationName.trim(), ids: [] }, [pick.id], Date.now())]);
-                setPick(undefined);
-                setActionMessage('Added to playlist');
-              }}
-            >
-              <label>
-                Add to playlist{' '}
-                <strong>{pick.title}</strong>
-                <select aria-label="Destination playlist" value={destination} onChange={(event) => setDestination(event.target.value)}>
-                  <option value="">Create playlist</option>
-                  {playlists.map((item) => (
-                    <option disabled={Boolean(item.source)} key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {!destination && <input aria-label="New playlist name" placeholder="Playlist name"
-                value={destinationName} onChange={event => setDestinationName(event.target.value)} required />}
-              <button className="primary">{destination ? 'Add' : 'Create and add'}</button>
-              <button type="button" onClick={() => setPick(undefined)}>
-                Cancel
-              </button>
-            </form>
-            </div>
-          )}
-          {page === 'Library' && youtubePlaylists.length > 0 && (
-            <div className="playlist-browser">
-              <h2>YouTube playlists</h2>
-              {youtubePlaylists.map((item) => (
-                <button
-                  key={item.id}
-                  className="library-link playlist-link"
-                  onClick={() => {
-                    setPlaylist(item);
-                    navigate('Playlist');
-                  }}
-                >
-                  <i>♫</i>
-                  <span>
-                    {item.title}
-                    <small>YouTube playlist</small>
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-          {page === 'Home' && resume && !video && (
-            <div className="resume-card">
-              <img src={resume.thumbnail_url} alt="" />
-              <div className="resume-copy">
-                <strong>Continue listening</strong>
-                <small>
-                  {resume.title} — {resume.author_name} · {clock(resume.time)} in
-                </small>
+              </header>
+              <div className="collection-actions">
+                <button type="button" className="play-fab" aria-label="Play liked songs" disabled={!likedTracks.length} onClick={() => playPlaylist(likedTracks, false)}><Icon name="play" size={22} /></button>
+                <button type="button" className="play-fab secondary-fab" aria-label="Shuffle liked songs" disabled={!likedTracks.length} onClick={() => playPlaylist(likedTracks, true)}><Icon name="shuffle" size={20} /></button>
+                {isNative && likedTracks.length > 0 && <button type="button" className="icon-button" aria-label="Download liked songs" title="Download all"
+                  onClick={() => { likedTracks.forEach(nativeDownload); setActionMessage('Liked songs added to downloads'); }}><Icon name="download" size={20} /></button>}
               </div>
-              <button
-                className="primary"
-                onClick={() => {
-                  const item = {
-                    id: resume.id,
-                    title: resume.title,
-                    author_name: resume.author_name,
-                    thumbnail_url: resume.thumbnail_url,
-                  };
-                  playVideo(item, [item]);
-                  setResume(null);
-                  window.setTimeout(() => seek(resume.time), 1500);
-                }}
-              >
-                Resume
-              </button>
-              <button className="resume-dismiss" aria-label="Dismiss" onClick={() => setResume(null)}>
-                ×
-              </button>
+              {likedTracks.length ? likedTracks.map((item, index) => pageRow(item, index, likedTracks)) : (
+                <div className="empty-state">
+                  <span className="empty-icon"><Icon name="heart" size={24} /></span>
+                  <h2>Songs you like live here</h2>
+                  <p>Tap the heart on any song to save it to Liked Songs.</p>
+                  <button type="button" className="secondary" onClick={() => navigate('Search')}>Find songs</button>
+                </div>
+              )}
             </div>
           )}
-          {isNative && page === 'Home' && playlists.some((item) =>
-            item.ids.includes(resumeLists[item.id]?.videoId)) && (
-            <section>
-              <h2>Continue your playlists</h2>
-              {playlists.filter((item) => item.ids.includes(resumeLists[item.id]?.videoId)).map((item) => (
-                <button className="secondary" key={item.id} onClick={() => {
-                  const resume = resumeLists[item.id];
-                  const rows = item.ids.flatMap((id) => {
-                    const track = videos.find((video) => video.id === id);
-                    return track ? [entry(track)] : [];
-                  });
-                  const index = rows.findIndex((row) => row.video.id === resume.videoId);
-                  if (index >= 0) playEntries(rows, index, resume.seconds, item.id);
-                }}>Continue {item.name}</button>
-              ))}
-            </section>
+
+          {page === 'Playlist' && (
+            <div className="view collection-view">
+              <header className="collection-hero">
+                <Cover src={playlistTracks[0]?.thumbnail_url} className="collection-art" />
+                <div className="collection-copy">
+                  <span className="collection-type">YouTube playlist</span>
+                  <h1>{playlist?.title || 'Playlist'}</h1>
+                  <p>{playlistTracks.length} songs{playlistStatus ? ' · loading' : ''}</p>
+                </div>
+              </header>
+              {playlistQueue.length > 0 && (
+                <div className="collection-actions">
+                  <button type="button" className="play-fab" aria-label="Play playlist" onClick={() => playPlaylist(playlistQueue, false)}><Icon name="play" size={22} /></button>
+                  <button type="button" className="play-fab secondary-fab" aria-label="Shuffle playlist" onClick={() => playPlaylist(playlistQueue, true)}><Icon name="shuffle" size={20} /></button>
+                  {isNative && <button type="button" className="icon-button" aria-label="Download playlist" title="Download playlist"
+                    onClick={() => { playlistQueue.forEach(nativeDownload); setActionMessage('Playlist added to downloads'); }}><Icon name="download" size={20} /></button>}
+                </div>
+              )}
+              {playlistStatus ? (
+                <p className="empty-state" role="status">{playlistStatus}</p>
+              ) : playlistTracks.map((item, index) => pageRow(item, index, playlistTracks))}
+            </div>
           )}
-          {page === 'Home' && recentVideos.length > 0 && (
-            <>
-              <h2>Recently played</h2>
-              <div className="cards">
-                {recentVideos.slice(0, 5).map((item) => (
-                  <button key={item.id} onClick={() => playVideo(item, recentVideos)}>
-                    <img src={item.thumbnail_url} alt="" />
-                    <strong>{item.title}</strong>
-                    <small>{item.author_name}</small>
-                  </button>
-                ))}
+
+          {page === 'Queue' && (
+            <div className="view queue-view">
+              <div className="page-head">
+                <h1>Queue</h1>
+                {queue.length > 0 && <button type="button" className="secondary" onClick={() => {
+                  setQueue([]);
+                  setActionMessage('Queue cleared');
+                }}>Clear queue</button>}
               </div>
-            </>
-          )}
-          {page === 'Home' && [
-            { title: 'Most played in the last 30 days', items: [...topTracks.values()].sort((a, b) => b.count - a.count).map(({ video }) => video) },
-            { title: 'Recently added', items: videos.filter((item) => added[item.id]).sort((a, b) => added[b.id] - added[a.id]) },
-          ].filter(({ items }) => items.length).map(({ title, items }) => (
-            <section key={title}>
-              <h2>{title}</h2>
-              {items.slice(0, 5).map((item, index) => pageRow(item, index, items))}
-            </section>
-          ))}
-          {page !== 'Home' && page !== 'My playlist' && page !== 'Artist' && <h2 ref={page === 'Search' ? searchResultsHeading : undefined} className={page === 'Search' ? 'search-results-heading' : undefined}>
-            {page === 'Playlist'
-                ? playlist?.title
-                : page === 'Search'
-                    ? 'Search results'
-                    : page === 'Queue'
-                      ? 'Play queue'
-                      : page === 'Offline'
-                        ? 'Downloaded'
-                        : page === 'Sync'
-                            ? 'Sync'
-                            : page}
-          </h2>}
-          {page === 'Playlist' && playlistQueue.length > 0 && (
-            <div className="playlist-actions">
-              <button className="primary" onClick={() => playPlaylist(playlistQueue, false)}>
-                ▶ Play all
-              </button>
-              <button className="secondary" onClick={() => playPlaylist(playlistQueue, true)}>
-                ⤨ Shuffle play
-              </button>
-            </div>
-          )}
-          {page === 'Queue' && radioSeed && (
-            <div className="radio-note">
-              <span>
-                ♾ Radio is on{radioLoading ? ' — loading more…' : ''}
-              </span>
-              <button type="button" className="secondary" onClick={stopRadio}>
-                Stop radio
-              </button>
-            </div>
-          )}
-          {page === 'Home' ? (!recentVideos.length && videos.length > 0 && <section>
-            <h2>From your library</h2>
-            {videos.slice(0, 5).map((item, index) => pageRow(item, index, videos))}
-          </section>) : page === 'Playlist' ? (
-            playlistStatus ? (
-              <p className="empty" role="status">
-                {playlistStatus}
-              </p>
-            ) : (
-              playlistTracks.map((item, index) => pageRow(item, index, playlistTracks))
-            )
-          ) : page === 'Queue' ? (
-            queue.length ? (
-              queue.map((item, index) => (
+              {radioSeed && (
+                <div className="radio-note">
+                  <span><Icon name="radio" size={17} /> Radio is on{radioLoading ? ' · loading more…' : ''}</span>
+                  <button type="button" className="text-link" onClick={stopRadio}>Stop radio</button>
+                </div>
+              )}
+              {queue.length ? queue.map((item, index) => (
                 <Fragment key={item.key}>
-                {index === 0 && currentQueueIndex > 0 && <h3 className="queue-section-title">Played</h3>}
-                {index === currentQueueIndex && <h3 className="queue-section-title">Now playing</h3>}
-                {index === currentQueueIndex + 1 && <h3 className="queue-section-title">Up next</h3>}
-                <div
-                  className={'track queue-track' + (item.key === current?.key ? ' is-playing' : '')}
-                  data-reorder-group="queue"
-                  data-reorder-index={index}
-                >
-                  <button className="track-play" onClick={() => playEntries(queue, index)}>
-                    <span className="index">{item.key === current?.key ? '♪' : index + 1}</span>
-                    <img src={item.video.thumbnail_url} alt="" />
-                    <span className="copy">
-                      <strong>{item.video.title}</strong>
-                      <small>{item.video.author_name}</small>
-                    </span>
-                  </button>
-                  <div className="track-actions">
-                  {editableQueue && index > currentQueueIndex &&
-                    dragHandle('queue', index, (from, to) => {
-                      if (from === to || to <= currentQueueIndex) return;
-                      const ordered = [...queue];
-                      ordered.splice(to, 0, ...ordered.splice(from, 1));
-                      if (isNative && current) nativeEditQueue(item.key, to - from);
-                      setQueue(ordered);
-                    })}
-                  {editableQueue && index > currentQueueIndex && [-1, 1].map((direction) => (
-                    <button key={direction} aria-label={direction < 0 ? 'Move up' : 'Move down'}
-                      disabled={!editableQueue || index <= currentQueueIndex
-                        || index + direction <= currentQueueIndex
-                        || index + direction < 0 || index + direction >= queue.length}
-                      onClick={() => {
-                        const ordered = [...queue];
-                        ordered.splice(index + direction, 0, ...ordered.splice(index, 1));
-                        if (isNative && current) nativeEditQueue(item.key, direction);
-                        setQueue(ordered);
-                      }}>{direction < 0 ? '↑' : '↓'}</button>
-                  ))}
-                  {editableQueue && index > currentQueueIndex && icon(
-                    'Remove from queue',
-                    '×',
-                    () => {
-                      if (isNative && current) nativeEditQueue(item.key, 0);
-                      setQueue((list) => list.filter((row) => row.key !== item.key));
-                    },
-                    false,
-                    !editableQueue || index <= currentQueueIndex,
-                  )}
-                  </div>
-                </div>
-                </Fragment>
-              ))
-            ) : (
-              <div className="empty"><p>The queue is empty.</p>
-                <button className="secondary" onClick={() => {
-                  navigate('Search');
-                  requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus());
-                }}>Add from search</button></div>
-            )
-          ) : page === 'Settings' ? (
-            <section className="settings-page">
-              <h3>Account &amp; sync</h3>
-              <div className="setting-row"><span>{syncSession ? 'Signed in' : 'Sync your library across devices'}</span>
-                <button className="secondary" onClick={() => navigate('Sync')}>Account &amp; sync</button></div>
-              <h3>Music and recommendations</h3>
-              <label className="setting-row"><span>Search catalog<small>Use All videos for obscure uploads, remixes or non-music content.</small></span>
-                <select value={musicSearch ? 'music' : 'all'} onChange={(event) => {
-                  setMusicSearch(event.target.value === 'music'); searchRequest.current++; setMatches([]); setSearchStatus('');
-                }}><option value="music">Music only</option><option value="all">All videos</option></select>
-              </label>
-              <label className="setting-row"><span>Music-only radio<small>Uses song-catalog results from the seed artist. Turn off to use ordinary related videos.</small></span>
-                <input type="checkbox" checked={musicRadio} onChange={(event) => {
-                  setMusicRadio(event.target.checked); stopRadio();
-                }} />
-              </label>
-              <h3>Playback</h3>
-              <label className="setting-row"><span>Normalize audio<small>Keep loudness more consistent between songs.</small></span>
-                <input type="checkbox" checked={normalize} onChange={(event) => setNormalize(event.target.checked)} />
-              </label>
-              <label className="setting-row"><span>Repeat</span><select value={repeat} onChange={(event) => setRepeat(+event.target.value)}>
-                <option value={0}>Off</option><option value={1}>Queue</option><option value={2}>Song</option>
-              </select></label>
-              <label className="setting-row"><span>Volume and boost · {volume}%</span><input type="range" min="0" max={isNative ? 300 : 100}
-                value={volume} onChange={(event) => {
-                  const value = +event.target.value; setVolume(value);
-                  if (isNative) nativeControl('volume', value); else player.current?.setVolume?.(value);
-                }} /></label>
-              <h3>Blocked videos and channels</h3>
-              {!Object.keys(blockedVideos).length && !Object.keys(blockedChannels).length && <p>Nothing blocked. Use a song's ••• menu to block recommendations.</p>}
-              {Object.entries(blockedVideos).map(([id, title]) => <div className="setting-row" key={id}><span>{title}<small>Video</small></span><button className="secondary" onClick={() => setBlockedVideos((items) => {
-                const next = { ...items }; delete next[id]; return next;
-              })}>Unblock</button></div>)}
-              {Object.entries(blockedChannels).map(([id, title]) => <div className="setting-row" key={id}><span>{title}<small>Channel</small></span><button className="secondary" onClick={() => setBlockedChannels((items) => {
-                const next = { ...items }; delete next[id]; return next;
-              })}>Unblock</button></div>)}
-              <LyricsStorageSettings />
-              {isNative && <h3>App updates</h3>}
-              {isDesktop ? <DesktopUpdates /> : isNative && <><p>Installed version {nativeAppVersion()}</p><button className="primary" onClick={nativeCheckUpdates}>Check for updates</button></>}
-            </section>
-          ) : page === 'Sync' ? (
-            <div className="sync-page">
-              <p className="sync-copy">
-                One account, your likes, history, recent videos and playlists — everywhere you use
-                Spotitube.
-              </p>
-              {syncSession ? (
-                <>
-                  <p className="sync-user">
-                    Signed in as <strong>{syncSession.user.email}</strong>
-                  </p>
-                  <p className="sync-status" role="status">
-                    {syncStatus || 'Ready'}
-                  </p>
-                  <div className="sync-actions">
-                    <button className="primary" onClick={() => pushNow()}>
-                      Sync now
+                  {index === 0 && currentQueueIndex > 0 && <h2 className="queue-section-title">Played</h2>}
+                  {index === currentQueueIndex && <h2 className="queue-section-title">Now playing</h2>}
+                  {index === currentQueueIndex + 1 && <h2 className="queue-section-title">Up next</h2>}
+                  <div className={'queue-row' + (item.key === current?.key ? ' is-current' : '')}
+                    data-reorder-group="queue" data-reorder-index={index}>
+                    <button type="button" className="queue-main" onClick={() => playEntries(queue, index)}>
+                      <span className="queue-index" aria-hidden="true">{item.key === current?.key
+                        ? <span className={'playing-bars' + (playing ? ' is-animated' : '')}><i /><i /><i /></span>
+                        : index + 1}</span>
+                      <Cover src={item.video.thumbnail_url} className="row-art" rounded="sm" />
+                      <span className="row-copy"><strong>{item.video.title}</strong><small>{item.video.author_name}</small></span>
                     </button>
-                    <button
-                      className="secondary"
-                      onClick={async () => {
+                    <div className="queue-actions">
+                      {editableQueue && index > currentQueueIndex && dragHandle('queue', index, (from, to) => {
+                        if (from === to || to <= currentQueueIndex) return;
+                        const ordered = [...queue];
+                        ordered.splice(to, 0, ...ordered.splice(from, 1));
+                        if (isNative && current) nativeEditQueue(item.key, to - from);
+                        setQueue(ordered);
+                      })}
+                      {editableQueue && index > currentQueueIndex && [-1, 1].map((direction) => (
+                        <button type="button" className="icon-button" key={direction}
+                          aria-label={direction < 0 ? 'Move up' : 'Move down'}
+                          disabled={index <= currentQueueIndex || index + direction <= currentQueueIndex
+                            || index + direction < 0 || index + direction >= queue.length}
+                          onClick={() => {
+                            const ordered = [...queue];
+                            ordered.splice(index + direction, 0, ...ordered.splice(index, 1));
+                            if (isNative && current) nativeEditQueue(item.key, direction);
+                            setQueue(ordered);
+                          }}><Icon name="chevron-down" size={16} className={direction < 0 ? 'flip-y' : ''} /></button>
+                      ))}
+                      {editableQueue && index > currentQueueIndex && (
+                        <button type="button" className="icon-button" aria-label="Remove from queue"
+                          onClick={() => {
+                            if (isNative && current) nativeEditQueue(item.key, 0);
+                            setQueue((list) => list.filter((row) => row.key !== item.key));
+                            setActionMessage('Removed from queue');
+                          }}><Icon name="close" size={16} /></button>
+                      )}
+                    </div>
+                  </div>
+                </Fragment>
+              )) : (
+                <div className="empty-state">
+                  <span className="empty-icon"><Icon name="queue" size={24} /></span>
+                  <h2>Your queue is empty</h2>
+                  <p>Find something to play and add songs to the queue.</p>
+                  <button type="button" className="primary" onClick={() => navigate('Search')}>Browse music</button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {page === 'Offline' && (
+            <div className="view downloads-view">
+              <div className="page-head">
+                <h1>Downloads</h1>
+                {offlineItems.length > 0 && <span className="page-count">{(offlineItems.reduce((sum, item) => sum + item.size, 0) / 1048576).toFixed(1)} MB used</span>}
+              </div>
+
+              {activeJobs.length > 0 && (
+                <section className="download-section">
+                  <h2>Downloading</h2>
+                  {activeJobs.map((job) => {
+                    const percent = job.total > 0 ? Math.min(100, Math.floor(job.received / job.total * 100)) : undefined;
+                    return (
+                      <div className="download-job" key={job.id}>
+                        <Cover src={job.thumbnail_url} className="row-art" rounded="sm" />
+                        <div className="download-copy">
+                          <strong>{job.title}</strong><small>{job.author_name} · {job.status}</small>
+                          <progress aria-label={'Download progress for ' + job.title}
+                            max={job.total > 0 ? job.total : 1} value={percent === undefined ? undefined : Math.min(job.total, job.received)} />
+                          <small>{(job.received / 1048576).toFixed(1)} MB{percent !== undefined ? ` · ${percent}%` : ''}</small>
+                        </div>
+                        <button type="button" className="secondary" aria-label={'Cancel download of ' + job.title}
+                          onClick={() => nativeCancelDownload(job.id)}>Cancel</button>
+                      </div>
+                    );
+                  })}
+                </section>
+              )}
+
+              {failedJobs.length > 0 && (
+                <section className="download-section">
+                  <h2>Needs attention</h2>
+                  {failedJobs.map((job) => (
+                    <div className="download-job" key={job.id}>
+                      <Cover src={job.thumbnail_url} className="row-art" rounded="sm" />
+                      <div className="download-copy"><strong>{job.title}</strong><small>{job.author_name} · {job.status}</small></div>
+                      <button type="button" className="secondary" aria-label={'Retry download of ' + job.title}
+                        onClick={() => nativeRetryDownload(job.id)}>Retry</button>
+                    </div>
+                  ))}
+                </section>
+              )}
+
+              <section className="download-section">
+                <h2>Downloaded</h2>
+                {offlineItems.length ? offlineItems.map((item, index) => {
+                  const asVideo: Video = { id: item.id, title: item.title, author_name: item.author_name, thumbnail_url: item.thumbnail_url };
+                  return (
+                    <div className="download-row" key={item.id}>
+                      <button type="button" className="download-main" onClick={() => playEntries(
+                        offlineItems.map((row) => entry({ id: row.id, title: row.title, author_name: row.author_name, thumbnail_url: row.thumbnail_url })), index)}>
+                        <Cover src={item.thumbnail_url} className="row-art" rounded="sm" />
+                        <span className="row-copy"><strong>{item.title}</strong><small>{item.author_name} · {(item.size / 1048576).toFixed(1)} MB</small></span>
+                      </button>
+                      <button type="button" className="icon-button" aria-label={'Remove download of ' + item.title}
+                        onClick={() => setRemoveDownload(asVideo)}><Icon name="trash" size={18} /></button>
+                    </div>
+                  );
+                }) : (
+                  <div className="empty-state">
+                    <span className="empty-icon"><Icon name="download" size={24} /></span>
+                    <h2>Nothing downloaded yet</h2>
+                    <p>Download songs to keep listening without a connection.</p>
+                    <button type="button" className="secondary" onClick={() => navigate('Library')}>Go to library</button>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {page === 'Settings' && (
+            <div className="view settings-view">
+              <div className="page-head"><h1>Settings</h1></div>
+
+              <section className="settings-card">
+                <h2>Account</h2>
+                <button type="button" className="setting-link" onClick={() => navigate('Sync')}>
+                  <span className="setting-avatar">{syncSession ? (syncSession.user.email || 'U').slice(0, 1).toUpperCase() : <Icon name="user" size={20} />}</span>
+                  <span className="row-copy"><strong>{syncSession ? syncSession.user.email : 'Sign in to sync'}</strong>
+                    <small>{syncSession ? 'Likes, playlists and history across devices' : 'Keep your library everywhere you use Spotitube'}</small></span>
+                  <Icon name="chevron-right" size={18} />
+                </button>
+                {syncError && <p role="alert">{syncError}</p>}
+                {!isNative && <a className="setting-link" href="/auth/google"><Icon name="external" size={18} /><span className="row-copy"><strong>YouTube account</strong><small>Connect to load your YouTube playlists</small></span><Icon name="chevron-right" size={18} /></a>}
+              </section>
+
+              <section className="settings-card">
+                <h2>Playback</h2>
+                <label className="setting-row"><span>Normalize volume<small>Keep loudness consistent between songs.</small></span>
+                  <input type="checkbox" checked={normalize} onChange={(event) => setNormalize(event.target.checked)} /></label>
+                <label className="setting-row"><span>Repeat</span>
+                  <select value={repeat} onChange={(event) => setRepeat(+event.target.value)}>
+                    <option value={0}>Off</option><option value={1}>Queue</option><option value={2}>Song</option>
+                  </select></label>
+                <label className="setting-row"><span>Volume{isNative ? ` and boost · ${volume}%` : ''}</span>
+                  <input type="range" min="0" max={isNative ? 300 : 100} value={volume}
+                    onChange={(event) => applyVolume(+event.target.value)} /></label>
+                {isNative && <div className="setting-row"><span>Mute<small>Keep the current volume for later.</small></span>
+                  <button type="button" className="secondary" aria-pressed={volume === 0} onClick={toggleMute}>{volume === 0 ? 'Unmute' : 'Mute'}</button></div>}
+              </section>
+
+              <section className="settings-card">
+                <h2>Music and recommendations</h2>
+                <label className="setting-row"><span>Search catalog<small>Use All videos for obscure uploads, remixes or non-music content.</small></span>
+                  <select value={musicSearch ? 'music' : 'all'} onChange={(event) => {
+                    setMusicSearch(event.target.value === 'music'); searchRequest.current++; setMatches([]); setSearchStatus('');
+                  }}><option value="music">Music only</option><option value="all">All videos</option></select></label>
+                <label className="setting-row"><span>Music-only radio<small>Use song-catalog results from the seed artist.</small></span>
+                  <input type="checkbox" checked={musicRadio} onChange={(event) => { setMusicRadio(event.target.checked); stopRadio(); }} /></label>
+              </section>
+
+              <section className="settings-card">
+                <h2>Blocked videos and channels</h2>
+                {!Object.keys(blockedVideos).length && !Object.keys(blockedChannels).length && <p className="settings-empty">Nothing blocked. Use a song's More menu to hide recommendations.</p>}
+                {Object.entries(blockedVideos).map(([id, title]) => (
+                  <div className="setting-row" key={id}><span>{title}<small>Video</small></span>
+                    <button type="button" className="secondary" onClick={() => setBlockedVideos((items) => {
+                      const next = { ...items }; delete next[id]; return next;
+                    })}>Unblock</button></div>
+                ))}
+                {Object.entries(blockedChannels).map(([id, title]) => (
+                  <div className="setting-row" key={id}><span>{title}<small>Channel</small></span>
+                    <button type="button" className="secondary" onClick={() => setBlockedChannels((items) => {
+                      const next = { ...items }; delete next[id]; return next;
+                    })}>Unblock</button></div>
+                ))}
+              </section>
+
+              {hasLyricsTimingStorage && (
+                <section className="settings-card">
+                  <h2>Lyrics and storage</h2>
+                  <LyricsStorageSettings />
+                </section>
+              )}
+
+              <section className="settings-card">
+                <h2>App updates</h2>
+                {isDesktop ? <DesktopUpdates /> : isNative ? (
+                  <div className="setting-row"><span>Installed version {nativeAppVersion()}<small>Get the latest fixes and features.</small></span>
+                    <button type="button" className="primary" onClick={nativeCheckUpdates}>Check for updates</button></div>
+                ) : <p className="settings-empty">You are using the web version of Spotitube.</p>}
+              </section>
+
+              <section className="settings-card about-card">
+                <h2>About</h2>
+                <p>Spotitube plays music from YouTube with playlists, lyrics, radio and offline downloads. Built for listening.</p>
+              </section>
+            </div>
+          )}
+
+          {page === 'Sync' && (
+            <div className="view sync-view">
+              <div className="page-head"><h1>Account &amp; sync</h1></div>
+              <section className="settings-card">
+                <p className="sync-copy">One account for your likes, history, recent videos and playlists — everywhere you use Spotitube.</p>
+                {syncSession ? (
+                  <>
+                    <div className="sync-user-card">
+                      <span className="setting-avatar">{syncSession.user.email?.slice(0, 1).toUpperCase()}</span>
+                      <div><strong>{syncSession.user.email}</strong><small>{syncStatus || 'Ready to sync'}</small></div>
+                    </div>
+                    <div className="sync-actions">
+                      <button type="button" className="primary" onClick={() => pushNow()}><Icon name="repeat" size={16} /> Sync now</button>
+                      <button type="button" className="secondary" onClick={async () => {
                         await signOut();
                         setSyncSession(null);
                         setSyncStatus('');
-                      }}
-                    >
-                      Sign out
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    submitSync('signin');
-                  }}
-                >
-                  <input
-                    type="email"
-                    aria-label="Email"
-                    placeholder="you@example.com"
-                    autoComplete="email"
-                    value={syncEmail}
-                    onChange={(event) => setSyncEmail(event.target.value)}
-                    required
-                  />
-                  <input
-                    type="password"
-                    aria-label="Password"
-                    placeholder="Password (6+ characters)"
-                    autoComplete="current-password"
-                    value={syncPassword}
-                    onChange={(event) => setSyncPassword(event.target.value)}
-                    required
-                    minLength={6}
-                  />
-                  <div className="sync-actions">
-                    <button className="primary" type="submit" disabled={syncBusy}>
-                      {syncBusy ? 'Working…' : 'Sign in'}
-                    </button>
-                    <button
-                      className="secondary"
-                      type="button"
-                      disabled={syncBusy}
-                      onClick={() => submitSync('signup')}
-                    >
-                      Create account
-                    </button>
-                  </div>
-                  {syncMessage && (
-                    <p role="alert" className="sync-message">
-                      {syncMessage}
-                    </p>
-                  )}
-                </form>
-              )}
-              <p className="sync-note">
-                Email + password via Supabase Auth. Your library lives in a row only your account can
-                read or write (row level security).
-              </p>
-            </div>
-          ) : page === 'Artist' ? (
-            <div className="artist-page">
-              <div className="artist-header">
-                {artistData?.avatar_url ? (
-                  <img className="artist-avatar" src={artistData.avatar_url} alt="" />
+                      }}>Sign out</button>
+                    </div>
+                  </>
                 ) : (
-                  <div className="artist-avatar artist-avatar-fallback">♫</div>
+                  <form className="sync-form" onSubmit={(event) => { event.preventDefault(); submitSync('signin'); }}>
+                    <label className="field-label">Email
+                      <input type="email" aria-label="Email" placeholder="you@example.com" autoComplete="email"
+                        value={syncEmail} onChange={(event) => setSyncEmail(event.target.value)} required />
+                    </label>
+                    <label className="field-label">Password
+                      <input type="password" aria-label="Password" placeholder="6+ characters" autoComplete="current-password"
+                        value={syncPassword} onChange={(event) => setSyncPassword(event.target.value)} required minLength={6} />
+                    </label>
+                    {syncMessage && <p role="alert" className="sync-message">{syncMessage}</p>}
+                    <div className="sync-actions">
+                      <button className="primary" type="submit" disabled={syncBusy}>{syncBusy ? 'Working…' : 'Sign in'}</button>
+                      <button className="secondary" type="button" disabled={syncBusy} onClick={() => submitSync('signup')}>Create account</button>
+                    </div>
+                  </form>
                 )}
-                <div>
-                    <h1>{artistData?.name || 'Artist'}</h1>
-                  <p className="artist-status">
-                    {artistStatus ||
-                      (artistData
-                        ? [
-                            typeof artistData.subscribers === 'number' && artistData.subscribers >= 0
-                              ? `${artistData.subscribers >= 1e6 ? (artistData.subscribers / 1e6).toFixed(1) + 'M' : artistData.subscribers >= 1e3 ? (artistData.subscribers / 1e3).toFixed(0) + 'K' : artistData.subscribers} subscribers`
-                              : null,
-                            artistData.uploads.length ? `${artistData.uploads.length} uploads` : null,
-                            artistData.playlists.length ? `${artistData.playlists.length} playlists` : null,
-                          ].filter(Boolean).join(' · ') || 'YouTube channel'
-                        : 'Loading channel…')}
-                  </p>
+                <p className="sync-note">Email + password via Supabase Auth. Your library lives in a row only your account can read or write.</p>
+              </section>
+            </div>
+          )}
+
+          {page === 'Artist' && (
+            <div className="view artist-view">
+              <header className="artist-header">
+                {artistData?.avatar_url
+                  ? <img className="artist-avatar" src={artistData.avatar_url} alt="" />
+                  : <div className="artist-avatar artist-avatar-fallback"><Icon name="user" size={34} /></div>}
+                <div className="artist-copy">
+                  <span className="collection-type">Artist</span>
+                  <h1>{artistData?.name || 'Artist'}</h1>
+                  <p className="artist-status">{artistStatus || (artistData ? [
+                    typeof artistData.subscribers === 'number' && artistData.subscribers >= 0
+                      ? `${artistData.subscribers >= 1e6 ? (artistData.subscribers / 1e6).toFixed(1) + 'M' : artistData.subscribers >= 1e3 ? (artistData.subscribers / 1e3).toFixed(0) + 'K' : artistData.subscribers} subscribers`
+                      : null,
+                    artistData.uploads.length ? `${artistData.uploads.length} uploads` : null,
+                    artistData.playlists.length ? `${artistData.playlists.length} playlists` : null,
+                  ].filter(Boolean).join(' · ') || 'YouTube channel' : 'Loading channel…')}</p>
                 </div>
-              </div>
+              </header>
               {artistData && artistData.uploads.length > 0 && (
-                <>
-                  <h2>Uploads</h2>
-                  <div className="cards">
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Popular uploads</h2></div>
+                  <div className="shelf-grid">
                     {artistData.uploads.map((item) => (
-                      <button key={item.id} onClick={() => playVideo(item, artistData.uploads)}>
-                        <img src={item.thumbnail_url} alt="" />
-                        <strong>{item.title}</strong>
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, artistData.uploads)}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
                       </button>
                     ))}
                   </div>
-                </>
+                </section>
               )}
               {artistData && artistData.playlists.length > 0 && (
-                <>
-                  <h2>Albums &amp; playlists</h2>
-                  {artistData.playlists.map((item) => (
-                    <button
-                      key={item.id}
-                      className="library-link playlist-link"
-                      onClick={() => {
-                        syncPlaylist(item.id);
-                        navigate('Library');
-                      }}
-                    >
-                      <i>♫</i>
-                      <span>
-                        {item.title}
-                        <small>{item.count ? `Import · ${item.count} videos` : 'Import playlist'}</small>
-                      </span>
-                    </button>
-                  ))}
-                </>
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Albums &amp; playlists</h2></div>
+                  <div className="shelf-grid">
+                    {artistData.playlists.map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => { syncPlaylist(item.id); navigate('Library'); }}>
+                        <span className="media-art youtube-cover"><Icon name="folder" size={34} /></span>
+                        <strong>{item.title}</strong><small>{item.count ? `Import · ${item.count} videos` : 'Import playlist'}</small>
+                      </button>
+                    ))}
+                  </div>
+                </section>
               )}
-              {artistData?.description && <details className="artist-about"><summary>About this channel</summary>
-                <p className="artist-description">{artistData.description}</p></details>}
+              {artistData?.description && <details className="artist-about"><summary>About this channel</summary><p>{artistData.description}</p></details>}
               {artistData && !artistData.uploads.length && !artistData.playlists.length && !artistStatus && (
-                <p className="empty">Nothing public on this channel yet.</p>
+                <div className="empty-state"><span className="empty-icon"><Icon name="user" size={24} /></span><h2>Nothing public yet</h2><p>This channel has no public uploads or playlists.</p></div>
               )}
             </div>
-          ) : page === 'Offline' ? (
-            offlineItems.length ? (
-              <>
-                <p className="offline-note">
-                  Plays without a network · {offlineItems.length} track
-                  {offlineItems.length === 1 ? '' : 's'} ·{' '}
-                  {(offlineItems.reduce((sum, item) => sum + item.size, 0) / 1048576).toFixed(1)} MB
-                </p>
-                {offlineItems.map((item, index) => {
-                  const asVideo: Video = {
-                    id: item.id,
-                    title: item.title,
-                    author_name: item.author_name,
-                    thumbnail_url: item.thumbnail_url,
-                  };
-                  return (
-                    <div className="track" key={item.id}>
-                      <button
-                        className="track-play"
-                        onClick={() =>
-                          playEntries(
-                            offlineItems.map((row) => entry({
-                              id: row.id,
-                              title: row.title,
-                              author_name: row.author_name,
-                              thumbnail_url: row.thumbnail_url,
-                            })),
-                            index,
-                          )
-                        }
-                      >
-                        <span className="index">{index + 1}</span>
-                        <img src={item.thumbnail_url} alt="" />
-                        <span className="copy">
-                          <strong>{item.title}</strong>
-                          <small>
-                            {item.author_name} · {(item.size / 1048576).toFixed(1)} MB
-                          </small>
-                        </span>
-                      </button>
-                      <button type="button" className="secondary remove-download" onClick={() => {
-                        setRemoveDownload(asVideo);
-                      }}>Remove download</button>
-                    </div>
-                  );
-                })}
-              </>
-            ) : (
-              <p className="empty">No downloads yet. Open a track’s More options menu to download it for offline playback.</p>
-            )
-          ) : shown.length ? (
-            shown.map((item, index) =>
-              page === 'My playlist' ? (
-                <div className={'playlist-select-row' + (editingTracks || listSelection.length ? ' selecting' : '')} key={listRows[index].row.key}
-                  onPointerDown={(event) => {
-                    if (event.button !== 0 || !(event.target as HTMLElement).closest('.track-play')) return;
-                    cancelSelectionHold();
-                    suppressSelectionClick.current = false;
-                    selectionStart.current = { x: event.clientX, y: event.clientY };
-                    selectionHold.current = setTimeout(() => {
-                      suppressSelectionClick.current = true;
-                      setListSelection((items) => items.includes(listRows[index].offset)
-                        ? items : [...items, listRows[index].offset]);
-                    }, 500);
-                  }}
-                  onPointerMove={(event) => {
-                    if (Math.hypot(event.clientX - selectionStart.current.x, event.clientY - selectionStart.current.y) > 10) cancelSelectionHold();
-                  }}
-                  onPointerUp={cancelSelectionHold}
-                  onPointerCancel={cancelSelectionHold}
-                  onContextMenu={(event) => event.preventDefault()}
-                  onClickCapture={(event) => {
-                    if (!(event.target as HTMLElement).closest('.track-play')) return;
-                    if (suppressSelectionClick.current) {
-                      suppressSelectionClick.current = false;
-                      event.preventDefault();
-                      event.stopPropagation();
-                    } else if (editingTracks || listSelection.length) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      const offset = listRows[index].offset;
-                      setListSelection((items) => items.includes(offset)
-                        ? items.filter((item) => item !== offset) : [...items, offset]);
-                    }
-                  }}
-                  data-reorder-group="playlist" data-reorder-index={listRows[index].offset}>
-                  <div>
-                  {(editingTracks || listSelection.length > 0) && <input type="checkbox" aria-label={'Select ' + item.title}
-                    checked={listSelection.includes(listRows[index].offset)}
-                    onChange={(event) => {
-                      const offset = listRows[index].offset;
-                      setListSelection((items) => event.target.checked
-                        ? [...items, offset] : items.filter((value) => value !== offset));
-                    }} />}
-                  {!selectedList?.source && !listQuery && listSort === 'manual' &&
-                    <>
-                      {dragHandle('playlist', listRows[index].offset, movePlaylistRow)}
-                      <button type="button" aria-label="Move playlist entry up" disabled={index === 0}
-                        onClick={() => movePlaylistRow(listRows[index].offset, listRows[index - 1].offset)}>↑</button>
-                      <button type="button" aria-label="Move playlist entry down" disabled={index === listRows.length - 1}
-                        onClick={() => movePlaylistRow(listRows[index].offset, listRows[index + 1].offset)}>↓</button>
-                    </>}
-                  </div>
-                  {pageRow(item, index, shown, !selectedList?.source)}
-                </div>
-              ) : pageRow(item, index, shown),
-            )
-          ) : (
-            <p className="empty">
-              {page === 'Search'
-                ? isNative
-                  ? searchStatus || 'Enter a song or artist and tap Search.'
-                  : searchMessage || 'No videos found.'
-                : page === 'My playlist'
-                  ? listQuery ? 'No tracks match your search.' : 'This playlist is empty. Use a track’s More menu to add it.'
-                  : page === 'Liked videos'
-                  ? 'Tap the heart next to a video to save it here.'
-                  : 'Add a YouTube link in Library to save your first track.'}
-            </p>
           )}
         </section>
-        <article className={'panel now' + (expanded ? ' is-open' : '') + (video && !isNative && !audioMode ? ' show-video' : '') + (video ? ' has-content' : '') +
-          (lyrics.status === 'ready' && !lyrics.lyrics.instrumental &&
-            (lyrics.lyrics.synced.length || lyrics.lyrics.plain) ? ' has-lyrics' : '')}>
-          <div className="panel-heading">
-            <h2>Now playing</h2>
-            {expanded && <button className="secondary" onClick={() => expand(false)}>Close</button>}
-            {video && (
-              <div className="now-tabs">
+
+        {video && (
+          <article className={'now' + (expanded ? ' is-open' : '') + (nowView === 'lyrics' ? ' lyrics-mode' : '')}>
+            <header className="now-head">
+              <button type="button" className="icon-button now-close" aria-label="Close now playing" onClick={() => expand(false)}><Icon name="chevron-down" size={20} /></button>
+              <div className="now-heading">
+                <span className="now-eyebrow">{nowView === 'lyrics' ? 'Lyrics' : isNative ? 'Now playing' : audioMode ? 'Now playing' : 'Video'}</span>
+              </div>
+              <div className="now-tabs" role="group" aria-label="Player view">
                 {isNative ? (
                   <>
-                    <button
-                      type="button"
-                      className={nowView === 'art' ? 'active' : ''}
-                      onClick={() => setNowView('art')}
-                    >
-                      Artwork
-                    </button>
-                    <button
-                      type="button"
-                      className={nowView === 'lyrics' ? 'active' : ''}
-                      onClick={() => setNowView('lyrics')}
-                    >
-                      Lyrics
-                    </button>
+                    <button type="button" className={nowView === 'art' ? 'active' : ''} onClick={() => setNowView('art')} aria-pressed={nowView === 'art'}>Artwork</button>
+                    <button type="button" className={nowView === 'lyrics' ? 'active' : ''} onClick={() => setNowView('lyrics')} aria-pressed={nowView === 'lyrics'}>Lyrics</button>
                   </>
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      className={audioMode && nowView === 'art' ? 'active' : ''}
-                      onClick={() => {
-                        setAudioMode(true);
-                        setNowView('art');
-                      }}
-                    >
-                      Audio
-                    </button>
-                    <button
-                      type="button"
-                      className={!audioMode ? 'active' : ''}
-                      onClick={() => setAudioMode(false)}
-                    >
-                      Video
-                    </button>
-                    <button
-                      type="button"
-                      className={audioMode && nowView === 'lyrics' ? 'active' : ''}
-                      onClick={() => {
-                        setAudioMode(true);
-                        setNowView('lyrics');
-                      }}
-                    >
-                      Lyrics
-                    </button>
+                    <button type="button" className={audioMode && nowView === 'art' ? 'active' : ''} onClick={() => { setAudioMode(true); setNowView('art'); }} aria-pressed={audioMode && nowView === 'art'}>Audio</button>
+                    <button type="button" className={!audioMode ? 'active' : ''} onClick={() => setAudioMode(false)} aria-pressed={!audioMode}>Video</button>
+                    <button type="button" className={audioMode && nowView === 'lyrics' ? 'active' : ''} onClick={() => { setAudioMode(true); setNowView('lyrics'); }} aria-pressed={audioMode && nowView === 'lyrics'}>Lyrics</button>
                   </>
                 )}
               </div>
-            )}
-          </div>
-          {video ? (
-            <>
+            </header>
+
+            <div className="now-body">
               {isNative || audioMode ? (
                 <>
                   <audio ref={audio} />
@@ -2223,197 +2633,159 @@ export default function App() {
                       onRetry={() => setLyricsAttempt((value) => value + 1)}
                     />
                   ) : (
-                    <img className="audio-art" src={video.thumbnail_url} alt="" />
+                    <div className="now-art-wrap">
+                      <Cover src={video.thumbnail_url} className="now-art" />
+                      <div className="now-copy">
+                        <h2>{video.title}</h2>
+                        {isNative && video.channel_url ? (
+                          <button type="button" className="artist-link" onClick={() => goToArtist(video.channel_url)}>{video.author_name}</button>
+                        ) : <p>{video.author_name}</p>}
+                      </div>
+                    </div>
                   )}
                 </>
               ) : (
-                <iframe
-                  ref={frame}
-                  key={current?.key}
-                  title={video.title}
-                  src={
-                    'https://www.youtube.com/embed/' +
-                    video.id +
-                    '?enablejsapi=1&playsinline=1&origin=' +
-                    encodeURIComponent(location.origin)
-                  }
-                  referrerPolicy="strict-origin-when-cross-origin"
-                  allow="autoplay; encrypted-media"
-                  allowFullScreen
-                />
-              )}
-              <h3>{video.title}</h3>
-              <button type="button" className="secondary" onClick={() => setBlockTarget(video)}>
-                Recommendation preferences
-              </button>
-              {isNative && video.channel_url ? (
-                <p>
-                  <button type="button" className="artist-link" onClick={() => goToArtist(video.channel_url)}>
-                    {video.author_name}
-                  </button>
-                </p>
-              ) : (
-                <p>{video.author_name}</p>
-              )}
-              <button className="secondary radio-start" onClick={() => startRadio(video)}>
-                ♾ Start radio
-              </button>
-              {isNative && (
-                <button
-                  type="button"
-                  className={'secondary normalize-toggle' + (normalize ? ' active' : '')}
-                  aria-pressed={normalize}
-                  onClick={() => setNormalize((value) => !value)}
-                >
-                  {normalize ? 'Normalize on' : 'Normalize off'}
-                </button>
-              )}
-              {playerError && <p role="status">{playerError}</p>}
-              {isNative && playerError.startsWith('Playback failed') && (
-                <div className="playlist-actions">
-                  <button className="secondary" onClick={() => nativeControl('retry')}>Retry</button>
-                  <button className="secondary" onClick={() => nativeControl('next')}>Next song</button>
+                <div className="now-video">
+                  <iframe
+                    ref={frame}
+                    key={current?.key}
+                    title={video.title}
+                    src={'https://www.youtube.com/embed/' + video.id + '?enablejsapi=1&playsinline=1&origin=' + encodeURIComponent(location.origin)}
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allow="autoplay; encrypted-media"
+                    allowFullScreen
+                  />
                 </div>
               )}
-              {isNative && (
-                <details onToggle={(event) => { if (!event.currentTarget.open) setCopyStatus(''); }}>
-                  <summary>Playback details</summary>
-                  <p>{playerError || (playing ? 'Playing' : 'Paused')} · {Math.max(0, Math.floor(buffered - time))} seconds buffered</p>
-                  <button className="secondary" onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText([
-                        'Spotitube playback',
-                        ...diagnosticLog,
-                        'Buffered ahead: ' + Math.max(0, Math.floor(buffered - time)) + ' seconds',
-                      ].join('\n'));
-                      setCopyStatus('Copied');
-                    } catch { setCopyStatus('Clipboard unavailable'); }
-                  }}>Copy diagnostic details</button>
-                  {copyStatus && <small role="status">{copyStatus}</small>}
-                </details>
+
+              {!(isNative || audioMode) && (
+                <div className="now-copy now-copy-video">
+                  <h2>{video.title}</h2>
+                  {isNative && video.channel_url ? (
+                    <button type="button" className="artist-link" onClick={() => goToArtist(video.channel_url)}>{video.author_name}</button>
+                  ) : <p>{video.author_name}</p>}
+                </div>
               )}
-              <a href={'https://www.youtube.com/watch?v=' + video.id} target="_blank" rel="noreferrer">
-                Watch on YouTube ↗
-              </a>
+
+              <div className="now-actions">
+                <button type="button" className={'icon-button' + (likes.includes(video.id) ? ' is-liked' : '')}
+                  aria-label={likes.includes(video.id) ? 'Remove from Liked Songs' : 'Add to Liked Songs'}
+                  aria-pressed={likes.includes(video.id)} onClick={() => favorite(video)}>
+                  <Icon name={likes.includes(video.id) ? 'heart-filled' : 'heart'} size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Add to playlist"
+                  onClick={() => { setDestination(playlists.find((item) => !item.source)?.id ?? ''); setDestinationName(''); setPick(video); }}>
+                  <Icon name="plus" size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Add to queue" onClick={() => addToQueue(video)}>
+                  <Icon name="queue" size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="View queue"
+                  onClick={() => { expand(false); navigate('Queue'); }}>
+                  <Icon name="list" size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Start radio" onClick={() => startRadio(video)}>
+                  <Icon name="radio" size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Recommendation preferences" onClick={() => setBlockTarget(video)}>
+                  <Icon name="sparkle" size={22} />
+                </button>
+              </div>
+
+              {playerError && <p className="now-error" role="status">{playerError}</p>}
+              {isNative && playerError.startsWith('Playback failed') && (
+                <div className="now-retry">
+                  <button type="button" className="secondary" onClick={() => nativeControl('retry')}>Retry</button>
+                  <button type="button" className="secondary" onClick={() => nativeControl('next')}>Next song</button>
+                </div>
+              )}
+
+              <details className="now-details">
+                <summary>Playback details</summary>
+                <p>{playerError || (playing ? 'Playing' : 'Paused')}{isNative ? ` · ${Math.max(0, Math.floor(buffered - time))} seconds buffered` : ''}</p>
+                {isNative && (
+                  <>
+                    <button type="button" className="secondary" onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(['Spotitube playback', ...diagnosticLog,
+                          'Buffered ahead: ' + Math.max(0, Math.floor(buffered - time)) + ' seconds'].join('\n'));
+                        setCopyStatus('Copied');
+                      } catch { setCopyStatus('Clipboard unavailable'); }
+                    }}>Copy diagnostic details</button>
+                    {copyStatus && <small role="status">{copyStatus}</small>}
+                  </>
+                )}
+                <a href={'https://www.youtube.com/watch?v=' + video.id} target="_blank" rel="noreferrer">Watch on YouTube <Icon name="external" size={13} /></a>
+              </details>
+              </div>
+
+              <div className="now-transport">{transport}</div>
+            </article>
+          )}
+      </main>
+
+      <footer className={'player' + (video ? ' has-track' : '')} aria-label="Playback controls">
+        <div className="player-track">
+          {video ? (
+            <>
+              <button type="button" className="player-cover-button" aria-label="Open now playing" onClick={() => { setNowView('art'); expand(true); }}>
+                <Cover src={video.thumbnail_url} className="player-cover" rounded="sm" />
+              </button>
+              <button type="button" className="player-meta" onClick={() => { setNowView('art'); expand(true); }}>
+                <strong>{video.title}</strong><small>{video.author_name}</small>
+              </button>
+              <button type="button" className={'icon-button player-like' + (likes.includes(video.id) ? ' is-liked' : '')}
+                aria-label={likes.includes(video.id) ? 'Remove from Liked Songs' : 'Add to Liked Songs'}
+                aria-pressed={likes.includes(video.id)} onClick={() => favorite(video)}>
+                <Icon name={likes.includes(video.id) ? 'heart-filled' : 'heart'} size={19} />
+              </button>
             </>
           ) : (
-            <div className="empty now-empty">
-              <span aria-hidden="true">♫</span>
-              <strong>A little music goes a long way.</strong>
-              <p>Pick a track and settle into your next listen.</p>
+            <div className="player-idle">
+              <span className="player-cover player-cover-placeholder"><Icon name="music" size={20} /></span>
+              <div><strong>Nothing playing</strong><small>Pick a track to start</small></div>
             </div>
           )}
-        </article>
-      </main>
-      <footer className={'player' + (video ? ' has-track' : '') + (expanded ? ' controls-open' : '')} aria-label="Playback controls">
-        <div className="track-info">
-          {!video && (
-            <div className="player-placeholder">
-              <span aria-hidden="true">♫</span>
-              <div>
-                Ready when you are
-                <small>Choose something to play</small>
-              </div>
-            </div>
-          )}
-          {video && (
-            <>
-              <button type="button" className="player-song-button" aria-label="Open now playing"
-                onClick={() => {
-                  setNowView('art');
-                  expand(value => !value);
-                }}>
-                <img src={video.thumbnail_url} alt="" />
-                <span className="copy">
-                  <strong>{video.title}</strong>
-                  <small>{video.author_name}</small>
-                </span>
-                <span aria-hidden="true">⌃</span>
-              </button>
-              {icon(
-                likes.includes(video.id) ? 'Unlike video' : 'Like video',
-                likes.includes(video.id) ? '♥' : '♡',
-                () => favorite(video),
-                likes.includes(video.id),
-              )}
-            </>
-          )}
         </div>
-        <button type="button" className="mini-play" aria-label={playing ? 'Pause' : 'Play'}
-          disabled={!video || Boolean(isNative && !nativeReady)}
-          onClick={() => playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.()}>
-          {playing ? 'Ⅱ' : '▶'}
-        </button>
-        <progress className="mini-progress" aria-label="Playback progress" value={Math.min(time, duration)} max={duration || 1} />
-        <div className="transport">
-          <div className="controls">
-            {icon('Shuffle', '⤨', changeShuffle, shuffle)}
-            {icon(
-              'Previous track',
-              '⏮',
-              () => (time > 3 ? player.current?.seekTo(0, true) : step(-1)),
-              false,
-              !video,
-            )}
-            <button
-              className="play"
-              aria-label={playing ? 'Pause' : 'Play'}
-              disabled={!video || Boolean(isNative && !nativeReady)}
-              onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}
-            >
-              {playing ? 'Ⅱ' : '▶'}
-            </button>
-            {icon('Next track', '⏭', () => step(1), false, !video)}
-            {icon(
-              ['Repeat off', 'Repeat queue', 'Repeat track'][repeat],
-              repeat === 2 ? '↻¹' : '↻',
-              () => setRepeat((value) => (value + 1) % 3),
-              Boolean(repeat),
-            )}
-          </div>
-          <div className="seek">
-            <span>{clock(time)}</span>
-            <input
-              aria-label="Playback position"
-              type="range"
-              min="0"
-              max={duration || 1}
-              value={Math.min(time, duration)}
-              disabled={!duration}
-              onChange={(event) => {
-                const value = +event.target.value;
-                seek(value);
-              }}
-            />
-            <span>{clock(duration)}</span>
-          </div>
+
+        <div className="player-center">
+          {transport}
         </div>
-        <div className={'extras' + (isNative ? ' android-volume' : '')}>
-          {icon('Open queue', '☰', () => { expand(false); navigate('Queue'); }, page === 'Queue')}
-          <button type="button" className="lyrics-shortcut" aria-label="Open lyrics" disabled={!video} onClick={() => {
+
+        <div className="player-extra">
+          <button type="button" className={'icon-button' + (page === 'Queue' ? ' is-active' : '')}
+            aria-label="Open queue" onClick={() => { expand(false); navigate('Queue'); }}><Icon name="queue" size={19} /></button>
+          <button type="button" className="icon-button" aria-label="Open lyrics" disabled={!video} onClick={() => {
             setNowView('lyrics');
             if (!isNative) setAudioMode(true);
+            expand(true);
             setLyricsOpenRequest((value) => value + 1);
-          }}>♫ Lyrics</button>
+          }}><Icon name="lyrics" size={19} /></button>
+          <button type="button" className="icon-button player-volume-toggle" aria-label={volume === 0 ? 'Unmute' : 'Mute'} onClick={toggleMute}>
+            <Icon name={volume === 0 ? 'mute' : volume < 50 ? 'volume-low' : 'volume'} size={19} />
+          </button>
           <label className="volume-control">
-            {isNative && <span>{volume}%</span>}
-            <input
-              aria-label={isNative ? 'Volume and boost' : 'Volume'}
-              type="range"
-              min="0"
-              max={isNative ? 300 : 100}
-              value={volume}
-              onChange={(event) => {
-                const value = +event.target.value;
-                setVolume(value);
-                if (isNative) nativeControl('volume', value);
-                else player.current?.setVolume?.(value);
-              }}
-            />
+            <input aria-label={isNative ? 'Volume and boost' : 'Volume'} type="range" min="0" max={isNative ? 300 : 100}
+              value={volume} onChange={(event) => applyVolume(+event.target.value)} />
           </label>
         </div>
+
+        <button type="button" className="mini-play" aria-label={playing ? 'Pause' : 'Play'}
+          disabled={!video || Boolean(isNative && !nativeReady)}
+          onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}>
+          <Icon name={playing ? 'pause' : 'play'} size={20} />
+        </button>
+        <progress className="mini-progress" aria-label="Playback progress" value={Math.min(time, duration)} max={duration || 1} />
       </footer>
-    </>
+
+      <nav className="mobile-tabs" aria-label="Main navigation">
+        <button type="button" className={page === 'Home' ? 'active' : ''} aria-current={page === 'Home' ? 'page' : undefined}
+          onClick={() => { expand(false); navigate('Home'); }}><Icon name="home" size={23} /><span>Home</span></button>
+        <button type="button" className={page === 'Search' ? 'active' : ''} aria-current={page === 'Search' ? 'page' : undefined}
+          onClick={() => { expand(false); navigate('Search'); requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus()); }}><Icon name="search" size={23} /><span>Search</span></button>
+        <button type="button" className={libraryActive ? 'active' : ''} aria-current={libraryActive ? 'page' : undefined}
+          onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={23} /><span>Library</span></button>
+      </nav>
+    </div>
   );
 }
-
