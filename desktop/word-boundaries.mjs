@@ -1,5 +1,5 @@
 /** Match known lyrics in order and recover short gaps between reliable word anchors. */
-export function applyWordBoundaries(lines, heard, wordsFor, tokensFor) {
+export function applyWordBoundaries(lines, heard, wordsFor, tokensFor, shift = 0) {
   const key = text => tokensFor(text).join(',');
   const reference = lines.flatMap((line, row) => {
     const words = wordsFor(line.text);
@@ -36,7 +36,9 @@ export function applyWordBoundaries(lines, heard, wordsFor, tokensFor) {
   const timed = Array.from({ length: lines.length }, () => []);
   reference.forEach((word, index) => {
     const boundary = words[mapped.get(index)];
-    timed[word.row].push(boundary ? { text: word.text, time: boundary.time, endTime: boundary.endTime } : null);
+    timed[word.row].push(boundary
+      ? { text: word.text, time: boundary.time - shift, endTime: boundary.endTime - shift }
+      : null);
   });
   return lines.map((line, i) => {
     const row = timed[i];

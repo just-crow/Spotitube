@@ -11,11 +11,17 @@ internal object LyricsWordTiming {
         audio: File,
         model: File,
         lines: JSONArray,
+        offset: Double,
         canceled: () -> Boolean,
         yieldForPlayback: () -> Unit,
         progress: (Double) -> Unit,
     ): JSONArray {
         val output = JSONArray(lines.toString())
+        // A per-track offset means the real vocal starts `offset` seconds after the
+        // written timestamp. Search there, but keep output in lyric coordinates so the
+        // player can keep applying the offset itself. Plain lyrics have no anchor.
+        val synced = output.optJSONObject(0)?.optDouble("time", Double.NaN)?.isFinite() == true
+        val shift = if (synced) offset else 0.0
         val emissions = mutableListOf<FloatArray>()
         LyricsAcousticModel(model).use { acoustic ->
             LyricsAudioDecoder.decode(audio, canceled) { sample, pcm ->
@@ -30,7 +36,7 @@ internal object LyricsWordTiming {
                 progress(emissions.size * FRAME_SECONDS)
             }
         }
-        if (output.optJSONObject(0)?.isNull("time") == true) {
+        if (!synced) {
             anchorPlainLyrics(output, emissions, canceled)
         }
         var previousEndFrame = 0
@@ -41,14 +47,15 @@ internal object LyricsWordTiming {
             if (existing != null && existing.length() > 0) {
                 // Already word-timed (partial lrcmux timing): keep it and continue after it.
                 previousEndFrame = maxOf(previousEndFrame,
-                    (existing.getJSONObject(existing.length() - 1).optDouble("endTime", 0.0) / FRAME_SECONDS).toInt())
+                    ((existing.getJSONObject(existing.length() - 1).optDouble("endTime", 0.0) + shift) /
+                        FRAME_SECONDS).toInt())
                 continue
             }
             if (!line.has("time")) continue
-            val start = line.getDouble("time")
+            val start = line.getDouble("time") + shift
             val end = (index + 1 until output.length()).asSequence()
-                .map { output.getJSONObject(it).optDouble("time", start) }
-                .firstOrNull { it > start } ?: (start + 8)
+                .map { output.getJSONObject(it).optDouble("time", Double.NaN) + shift }
+                .firstOrNull { it.isFinite() && it > start } ?: (start + 8)
             val words = LyricsText.words(line.getString("text"))
             val tokenGroups = words.map { LyricsText.tokens(it.text) }
             if (words.isEmpty() || tokenGroups.any { it.isEmpty() }) continue
@@ -66,8 +73,8 @@ internal object LyricsWordTiming {
                 val textStart = if (wordIndex == 0) 0 else word.index
                 val textEnd = words.getOrNull(wordIndex + 1)?.index ?: text.length
                 result.put(JSONObject().put("text", text.substring(textStart, textEnd))
-                    .put("time", (from + first.startFrame) * FRAME_SECONDS)
-                    .put("endTime", (from + last.endFrame) * FRAME_SECONDS))
+                    .put("time", (from + first.startFrame) * FRAME_SECONDS - shift)
+                    .put("endTime", (from + last.endFrame) * FRAME_SECONDS - shift))
             }
             line.put("words", result)
         }

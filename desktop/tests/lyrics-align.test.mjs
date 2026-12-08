@@ -100,6 +100,34 @@ test('windowed retries with the wider ladder recover lines old padding missed', 
   assert.ok(result.lines[0].words?.length, '3 s padding should reach vocals 1.8 s late');
 });
 
+test('per-track offset moves the search window and returns lyric coordinates', () => {
+  const random = mulberry32(31);
+  const { frames } = synthesize(tokens, 90, random); // vocals start at 1.8 s
+  const lines = [{ time: 1.5, text: line }];
+  const plain = alignLines({ frames, lines, wordsFor,
+    tokensFor, durationSeconds: frames.length / FRAME_RATE });
+  const shifted = alignLines({ frames, lines, wordsFor, tokensFor,
+    durationSeconds: frames.length / FRAME_RATE, offset: 0.3 });
+  assert.ok(plain.lines[0].words?.length);
+  assert.ok(shifted.lines[0].words?.length);
+  // The written timestamp is untouched; only the search anchor moved.
+  assert.equal(shifted.lines[0].time, 1.5);
+  const delta = plain.lines[0].words[0].time - shifted.lines[0].words[0].time;
+  assert.ok(Math.abs(delta - 0.3) < 0.1, `expected a ~0.3 s difference, got ${delta}`);
+});
+
+test('plain lyrics ignore the per-track offset because they have no anchors', () => {
+  const random = mulberry32(37);
+  const { frames } = synthesize(tokens, 40, random);
+  const lines = [{ text: line }];
+  const plain = alignLines({ frames, lines, wordsFor,
+    tokensFor, durationSeconds: frames.length / FRAME_RATE });
+  const shifted = alignLines({ frames, lines, wordsFor, tokensFor,
+    durationSeconds: frames.length / FRAME_RATE, offset: 2 });
+  assert.deepEqual(shifted.lines[0].words, plain.lines[0].words);
+  assert.equal(shifted.lines[0].time, plain.lines[0].time);
+});
+
 test('existing word timings are preserved and count as timed', () => {
   const lines = [{ time: 1, text: 'we are singing', words: [{ text: 'we ', time: 1, endTime: 1.4 }] }];
   const result = alignLines({ frames: [], lines, wordsFor,

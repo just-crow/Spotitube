@@ -205,6 +205,36 @@ function plainTrial(strategy, random) {
     totalWords: words.reduce((sum, w) => sum + w.length, 0) };
 }
 
+function offsetTrial(random, drift, correction) {
+  const songLines = ['we are singing in the wind', 'hold me closer while the night',
+    'every heartbeat calls your name', 'under starlight we belong', 'and the morning finds us here'];
+  const words = songLines.map(text => matchAll(text).map(word => ({ text: word[0], tokens: tokensFor(word[0]).length })));
+  const sung = songLines.map((text, index) => ({
+    text, tokens: words[index].flatMap(word => tokensFor(word.text)), words: words[index], start: 4 + index * 6,
+  }));
+  const { frames, truth } = synthesizeSong(sung, sung.map(line => line.start), random);
+  // Every written timestamp is `drift` seconds away from the vocals; `correction` is
+  // the offset a listener would dial in to compensate.
+  const result = alignLines({
+    frames,
+    lines: songLines.map((text, index) => ({ text, time: sung[index].start + drift })),
+    wordsFor, tokensFor, durationSeconds: frames.length / FRAME_RATE, offset: correction,
+  });
+  const recovered = result.lines.flatMap((line, index) => (line.words ?? []).map(word => ({ index, word })));
+  const errors = recovered.map(({ index, word }) => {
+    const actual = truth.find(entry => entry.index === index && entry.word === word.text.trim());
+    // word.time is in lyric coordinates; the player adds the offset back when playing.
+    return actual ? Math.abs(word.time + correction - actual.start) : null;
+  }).filter(error => error !== null);
+  return {
+    timedLines: new Set(recovered.map(({ index }) => index)).size,
+    totalLines: songLines.length,
+    timedWords: errors.length,
+    totalWords: truth.length,
+    meanError: errors.length ? errors.reduce((a, b) => a + b, 0) / errors.length : null,
+  };
+}
+
 function runAccuracy(trials = 40) {
   const random = mulberry32(1234);
   const runs = {};
@@ -293,6 +323,18 @@ for (const name of ['oldPlain', 'newPlain']) {
   console.log(`plain  ${name}: lines word-timed ${stats.timedLines}/${stats.totalLines}` +
     ` (${(stats.timedLines / stats.totalLines * 100).toFixed(0)}%), words ${stats.timedWords}/${stats.totalWords}` +
     ` (${(stats.timedWords / stats.totalWords * 100).toFixed(0)}%) — two phantom lines are never sung`);
+}
+
+console.log('\n=== 2b. Per-track offset (written timestamps all 4.5 s off) ===');
+{
+  const drift = 4.5;
+  const before = offsetTrial(mulberry32(9100), drift, 0);
+  const after = offsetTrial(mulberry32(9100), drift, -drift);
+  const show = (label, r) => console.log(`${label}: lines ${r.timedLines}/${r.totalLines},` +
+    ` words ${r.timedWords}/${r.totalWords}, mean boundary error ` +
+    `${r.meanError === null ? 'n/a' : (r.meanError * 1000).toFixed(0) + ' ms'}`);
+  show('without offset', before);
+  show('with offset   ', after);
 }
 
 console.log('\n=== 3. Speed ===');

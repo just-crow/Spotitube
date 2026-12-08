@@ -24,6 +24,10 @@ lyrics are still used as-is when available.
   the synthetic benchmark dropped from 349 ms to 11 ms.
 - Lines that already have word timing (partial lrcmux) are preserved and the generator
   continues after them.
+- The per-track offset now participates in alignment: synced lines are searched at
+  `timestamp + offset`, and the result is stored back in lyric coordinates so the player
+  still applies the offset itself. Plain lyrics ignore it because they have no anchors.
+  A nonzero offset is part of the cache key, so each correction gets its own alignment.
 
 ### UI (`src/components/LyricsPane.tsx`, `src/lib/lyrics-offset.ts`)
 - The "Generate word timing" control appears whenever any lyric line still lacks words,
@@ -31,6 +35,8 @@ lyrics are still used as-is when available.
   that case.
 - The per-track offset is persisted (`spotitube-lyrics-offset`, capped at 500 tracks)
   and restored when a track is played again. Controls are now ±0.1 s, ±0.5 s and Reset.
+- Adjusting the offset keeps the current word timing visible; press "Regenerate word
+  timing" to re-align with the corrected anchors.
 
 ### Cache
 - Desktop timing keys are prefixed with `v2`; Android result files use
@@ -62,6 +68,13 @@ npm run bench:lyrics:real   # real model + Windows TTS audio, ground truth from 
 The plain case is all-or-nothing before the change: one unconfident line returned no
 timing for the entire song.
 
+### Per-track offset (written timestamps 4.5 s off)
+
+| | lines | words | mean boundary error |
+|---|---|---|---|
+| without offset | 4 / 5 | 21 / 27 | 5699 ms (wrong matches) |
+| with offset | 5 / 5 | 27 / 27 | 0 ms |
+
 ### Real audio (real MMS_FA model, SAPI speech)
 
 | | result |
@@ -73,8 +86,8 @@ timing for the entire song.
 
 ### Speed
 
-- Tokenizer: ~890k words/s.
-- Viterbi alignment: a 9-minute track in ~40 ms (model inference dominates runtime).
+- Tokenizer: ~790k words/s.
+- Viterbi alignment: a 9-minute track in ~50 ms (model inference dominates runtime).
 
 ## Tests
 
@@ -85,7 +98,7 @@ android/gradlew.bat :app:testDebugUnitTest
 ```
 
 New tests cover romanization/segmentation, partial and estimated alignment, the
-score-based window selection, and offset persistence/eviction.
+score-based window selection, offset-aware alignment, and offset persistence/eviction.
 
 ## Known limits
 

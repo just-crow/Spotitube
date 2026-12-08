@@ -172,13 +172,16 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   const plain = state.status === 'ready' && !state.lyrics.instrumental ? state.lyrics.plain : '';
   const input = sourceLines.length ? sourceLines : plain.split(/\r?\n/).map(text => text.trim())
     .filter(text => /\p{L}/u.test(text)).map(text => ({ text }));
+  // Only synced lyrics have anchors to correct. Plain lyrics are placed from the audio
+  // itself, so a display offset must not fragment their cache or move the search.
+  const alignmentOffset = sourceLines.length ? offset : 0;
   const key = JSON.stringify(input);
   const [generated, setGenerated] = useState<{ id: string; key: string; lines: LyricLine[] }>();
   const [job, setJob] = useState({ stage: '', progress: 0 });
   useEffect(() => {
     if (!bridge?.lyricsTimingResult || !video || key === '[]') return;
     const id = video.id;
-    const request = bridge.lyricsTimingRequest?.(id, key);
+    const request = bridge.lyricsTimingRequest?.(id, key, alignmentOffset);
     let disposed = false;
     let polling = false;
     let lastResult: string | undefined;
@@ -187,13 +190,17 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       polling = true;
       try {
       const status = JSON.parse((await bridge?.lyricsTimingStatus?.()) || '{}');
-      const result = await bridge?.lyricsTimingResult?.(id, key);
+      const result = await bridge?.lyricsTimingResult?.(id, key, alignmentOffset);
       const requestKey = await request;
       if (disposed) return;
       setJob(status.id === id && (!requestKey || status.request === requestKey) ? { stage: status.stage, progress: status.progress } : { stage: '', progress: 0 });
       if (result === lastResult) return;
       lastResult = result;
-      setGenerated(result ? { id, key, lines: JSON.parse(result) } : undefined);
+      // A changed offset may not have a cached result yet. Keep the previous timings
+      // visible (the player already shifts them) until the user regenerates.
+      setGenerated(current => result
+        ? { id, key, lines: JSON.parse(result) }
+        : current && current.id === id && current.key === key ? current : undefined);
       if (result && state.status === 'ready') {
         try { localStorage.setItem('spotitube-local-lyrics:' + id, JSON.stringify(state.lyrics)); } catch { /* Storage can be full. */ }
       }
@@ -204,7 +211,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     void refresh();
     const timer = window.setInterval(refresh, 1000);
     return () => { disposed = true; window.clearInterval(timer); };
-  }, [video?.id, key]);
+  }, [video?.id, key, alignmentOffset]);
   const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
   const timedLineCount = lines.filter(line => line.words?.length).length;
   const lyricLineCount = lines.filter(line => /\p{L}/u.test(line.text)).length;
@@ -215,7 +222,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   const prompt = timingPrompt && timingPrompt.id === video?.id && timingPrompt.key === key ? timingPrompt : undefined;
   async function startTiming(id: string) {
     setTimingPrompt(undefined);
-    if (await bridge?.startLyricsTiming?.(id, key)) {
+    if (await bridge?.startLyricsTiming?.(id, key, alignmentOffset)) {
       setJob({ stage: 'Preparing', progress: 0 });
       if (state.status === 'ready') {
         try { localStorage.setItem('spotitube-local-lyrics:' + id, JSON.stringify(state.lyrics)); } catch { /* Storage can be full. */ }

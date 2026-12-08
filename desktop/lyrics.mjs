@@ -20,9 +20,17 @@ export function createLyricsJobs(directory, localAudio, remoteAudio) {
     } catch { return undefined; }
   }
   let controller, status = {};
-  // v2 key: romanization and partial alignment changed the timing format.
-  const key = ({ id, lines }) => createHash('sha256').update('v2\n' + id + '\n' + lines).digest('hex');
-  const valid = args => validId(args.id) && typeof args.lines === 'string' && args.lines.length <= 200000;
+  // v2 key: romanization and partial alignment changed the timing format. A nonzero
+  // per-track offset is part of the key so each correction gets its own alignment;
+  // zero keeps the original key so existing timings stay valid.
+  const offsetKey = value => {
+    const shift = Math.round((Number(value) || 0) * 1000) / 1000;
+    return shift ? shift.toFixed(3) + '\n' : '';
+  };
+  const key = ({ id, lines, offset }) => createHash('sha256')
+    .update('v2\n' + id + '\n' + offsetKey(offset) + lines).digest('hex');
+  const valid = args => validId(args.id) && typeof args.lines === 'string' && args.lines.length <= 200000 &&
+    (args.offset === undefined || (Number.isFinite(args.offset) && Math.abs(args.offset) <= 30));
   const result = args => path.join(directory, key(args) + '.json');
   const installed = async () => await length(model) === size;
   async function writeResponse(response, destination, signal, max, progress) {
@@ -70,7 +78,8 @@ export function createLyricsJobs(directory, localAudio, remoteAudio) {
       signal.throwIfAborted();
       const lines = await new Promise((resolve, reject) => {
         const worker = new Worker(new URL('./lyrics-worker.mjs', import.meta.url), {
-          workerData: { model, audio: cached || audio, lines: JSON.parse(args.lines), whisper },
+          workerData: { model, audio: cached || audio, lines: JSON.parse(args.lines), whisper,
+            offset: Number(args.offset) || 0 },
         });
         const cancel = () => { void worker.terminate(); reject(new Error('Canceled')); };
         signal.addEventListener('abort', cancel, { once: true });

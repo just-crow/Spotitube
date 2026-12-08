@@ -683,8 +683,8 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public boolean lyricsAudioDownloaded(String id) {
             return id.matches("[A-Za-z0-9_-]{11}") && OfflineStore.fileFor(MainActivity.this, id) != null;
         }
-        @JavascriptInterface public boolean startLyricsTiming(String id, String lines) {
-            boolean started = LyricsTimingJobs.start(MainActivity.this, id, lines);
+        @JavascriptInterface public boolean startLyricsTiming(String id, String lines, double offset) {
+            boolean started = LyricsTimingJobs.start(MainActivity.this, id, lines, offset);
             if (started && android.os.Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 runOnUiThread(() -> requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 74));
@@ -692,8 +692,8 @@ public final class MainActivity extends Activity {
             return started;
         }
         @JavascriptInterface public String lyricsTimingStatus() { return LyricsTimingJobs.snapshot(); }
-        @JavascriptInterface public String lyricsTimingRequest(String id, String lines) { return LyricsTimingJobs.request(MainActivity.this, id, lines); }
-        @JavascriptInterface public String lyricsTimingResult(String id, String lines) { return LyricsTimingJobs.result(MainActivity.this, id, lines); }
+        @JavascriptInterface public String lyricsTimingRequest(String id, String lines, double offset) { return LyricsTimingJobs.request(MainActivity.this, id, lines, offset); }
+        @JavascriptInterface public String lyricsTimingResult(String id, String lines, double offset) { return LyricsTimingJobs.result(MainActivity.this, id, lines, offset); }
         @JavascriptInterface public void cancelLyricsTiming() { LyricsTimingJobs.cancel(); }
 
         @JavascriptInterface public String appVersion() { return BuildConfig.VERSION_NAME; }

@@ -11,6 +11,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
@@ -42,34 +43,39 @@ internal object LyricsTimingJobs {
     @JvmStatic fun cancel() { canceled = true }
     @JvmStatic fun installed(context: Context): Boolean = LyricsModelStore.installed(context) != null
 
-    private fun resultFile(context: Context, id: String, lyrics: String): File {
-        val key = MessageDigest.getInstance("SHA-256").digest((id + "\n" + lyrics).toByteArray())
+    private fun resultFile(context: Context, id: String, lyrics: String, offset: Double): File {
+        // Zero offsets keep the v2 key so existing timings stay valid; a correction is
+        // part of the key so each offset gets its own alignment.
+        val shift = Math.round(offset * 1000) / 1000.0
+        val suffix = if (shift == 0.0) "" else String.format(Locale.US, "%.3f", shift) + "\n"
+        val key = MessageDigest.getInstance("SHA-256").digest((id + "\n" + suffix + lyrics).toByteArray())
             .joinToString("") { "%02x".format(it) }
         // v2: romanization and partial alignment changed the timing format.
         return File(context.noBackupFilesDir, "lyrics-timing-2-" + key + ".json")
     }
 
-    @JvmStatic fun request(context: Context, id: String, lyrics: String): String =
-        resultFile(context, id, lyrics).name
+    @JvmStatic fun request(context: Context, id: String, lyrics: String, offset: Double): String =
+        resultFile(context, id, lyrics, offset).name
 
-    @JvmStatic fun result(context: Context, id: String, lyrics: String): String =
-        runCatching { AtomicFile(resultFile(context, id, lyrics)).readFully().decodeToString() }.getOrDefault("")
+    @JvmStatic fun result(context: Context, id: String, lyrics: String, offset: Double): String =
+        runCatching { AtomicFile(resultFile(context, id, lyrics, offset)).readFully().decodeToString() }.getOrDefault("")
 
-    @JvmStatic fun downloadModel(context: Context): Boolean = startJob(context, null, "")
+    @JvmStatic fun downloadModel(context: Context): Boolean = startJob(context, null, "", 0.0)
 
     @JvmStatic
-    fun start(context: Context, id: String, lyrics: String): Boolean {
-        if (!id.matches(Regex("[A-Za-z0-9_-]{11}")) || lyrics.length > 200_000) return false
-        return startJob(context, id, lyrics)
+    fun start(context: Context, id: String, lyrics: String, offset: Double): Boolean {
+        if (!id.matches(Regex("[A-Za-z0-9_-]{11}")) || lyrics.length > 200_000 ||
+            !offset.isFinite() || kotlin.math.abs(offset) > 30) return false
+        return startJob(context, id, lyrics, offset)
     }
 
     @Synchronized
-    private fun startJob(context: Context, id: String?, lyrics: String): Boolean {
+    private fun startJob(context: Context, id: String?, lyrics: String, offset: Double): Boolean {
         if (running) return false
         running = true
         canceled = false
         val app = context.applicationContext
-        val request = if (id == null) "model" else resultFile(app, id, lyrics).name
+        val request = if (id == null) "model" else resultFile(app, id, lyrics, offset).name
         fun report(stage: String, progress: Double = 0.0) {
             status = JSONObject().put("id", id).put("request", request).put("stage", stage).put("progress", progress).toString()
         }
@@ -106,7 +112,7 @@ internal object LyricsTimingJobs {
                 report("Aligning lyrics")
                 val power = app.getSystemService(PowerManager::class.java)
                 var alignmentProgress = 0.0
-                val timed = LyricsWordTiming.generate(audio, model, lines, { canceled }, {
+                val timed = LyricsWordTiming.generate(audio, model, lines, offset, { canceled }, {
                     var waited = false
                     while (!canceled && (PlaybackService.isPlaybackBuffering() ||
                             (Build.VERSION.SDK_INT >= 29 && power.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE))) {
@@ -125,7 +131,7 @@ internal object LyricsTimingJobs {
                         report("No reliable word timings found. Try a different lyrics match.")
                         return@execute
                     }
-                    val file = AtomicFile(resultFile(app, id, lyrics))
+                    val file = AtomicFile(resultFile(app, id, lyrics, offset))
                     val output = file.startWrite()
                     try {
                         output.write(timed.toString().toByteArray())

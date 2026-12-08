@@ -76,7 +76,7 @@ export function estimateLineTimes(lines, groups, durationSeconds) {
  * first; lines it cannot place confidently fall back to estimated times plus a
  * windowed retry.
  */
-export function alignLines({ frames, lines, wordsFor, tokensFor, durationSeconds }) {
+export function alignLines({ frames, lines, wordsFor, tokensFor, durationSeconds, offset = 0 }) {
   // wordsFor may return Intl.Segmenter parts ({ index, text }) or regex matches
   // (match arrays with [0]); normalize both to { index, text }.
   const entries = lines.map(line => ({
@@ -85,9 +85,13 @@ export function alignLines({ frames, lines, wordsFor, tokensFor, durationSeconds
   }));
   const groups = entries.map(line => line.wordsFound.map(word => tokensFor(word.text)));
   const plain = !Number.isFinite(lines[0]?.time);
+  // A per-track offset says the vocal really starts `offset` seconds after the written
+  // timestamp. Search there, but return timings in lyric coordinates so the player can
+  // keep applying the offset itself. Plain lyrics have no anchor, so it does not apply.
+  const shift = plain ? 0 : Number(offset) || 0;
   const times = plain
     ? estimateLineTimes(entries, groups, durationSeconds)
-    : entries.map(line => line.time);
+    : entries.map(line => line.time + shift);
   // Global pass over plain lyrics; sequential slices of its spans serve each line.
   const all = plain ? align(frames, groups.flat(2)) : undefined;
   let cursor = 0;
@@ -140,8 +144,8 @@ export function alignLines({ frames, lines, wordsFor, tokensFor, durationSeconds
     let token = 0;
     const words = wordsFound.map((word, i) => ({
       text: line.text.slice(i ? word.index : 0, wordsFound[i + 1]?.index),
-      time: (from + spans[token].start) / FRAME_RATE,
-      endTime: (from + spans[(token += groups[index][i].length) - 1].end) / FRAME_RATE,
+      time: (from + spans[token].start) / FRAME_RATE - shift,
+      endTime: (from + spans[(token += groups[index][i].length) - 1].end) / FRAME_RATE - shift,
     }));
     return { ...line, ...(plain ? { time: aligned } : {}), words };
   });
