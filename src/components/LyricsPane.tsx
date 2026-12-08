@@ -88,7 +88,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     }, window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220);
   }
   useEffect(() => () => clearTimeout(closeTimer.current), []);
-  const [playerHeight, setPlayerHeight] = useState(0);
+  const [bottomInset, setBottomInset] = useState(0);
   useEffect(() => {
     if (!fullscreen) return;
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -96,16 +96,29 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     document.body.style.overflow = 'hidden';
     const close = (event: KeyboardEvent) => { if (event.key === 'Escape') closeFullscreen(); };
     window.addEventListener('keydown', close);
-    const player = document.querySelector('.player');
-    const measure = () => setPlayerHeight(player?.getBoundingClientRect().height ?? 0);
+    // Full screen lyrics end above the visible transport (sheet bar on phones, player bar on desktop).
+    const measure = () => {
+      const sheetTransport = document.querySelector('.now.is-open .now-transport');
+      const rect = sheetTransport?.getBoundingClientRect();
+      if (rect && rect.height > 0) {
+        setBottomInset(Math.max(0, Math.round(window.innerHeight - rect.top)));
+        return;
+      }
+      const player = document.querySelector('.player');
+      setBottomInset(player?.getBoundingClientRect().height ?? 0);
+    };
     const observer = new ResizeObserver(measure);
+    const sheetTransport = document.querySelector('.now.is-open .now-transport');
+    const player = document.querySelector('.player');
+    if (sheetTransport) observer.observe(sheetTransport);
     if (player) observer.observe(player);
+    window.addEventListener('resize', measure);
     measure();
-    return () => { document.body.style.overflow = previous; observer.disconnect(); window.removeEventListener('keydown', close); };
+    return () => { document.body.style.overflow = previous; observer.disconnect(); window.removeEventListener('resize', measure); window.removeEventListener('keydown', close); };
   }, [fullscreen]);
   function present(content: ReactNode) {
     return fullscreen ? createPortal(<section className={'lyrics-fullscreen' + (closing ? ' is-closing' : '')} aria-label="Full screen now playing"
-      style={{ bottom: playerHeight }}>{content}</section>, document.body) : content;
+      style={{ bottom: bottomInset }}>{content}</section>, document.body) : content;
   }
   const [chosen, setChosen] = useState<LyricsMatch>();
   const [searching, setSearching] = useState(false);
@@ -240,7 +253,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     // Scroll only the lyric list, never the page around it.
     const top = line.offsetTop - container.clientHeight / 2 + line.clientHeight / 2;
     container.scrollTo({ top: Math.max(0, top), behavior: jump || window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-  }, [active, following, fullscreen, playerHeight, clock.revision, lines]);
+  }, [active, following, fullscreen, bottomInset, clock.revision, lines]);
   function browse() {
     setFollowing(false);
     manualUntil.current = Date.now();

@@ -148,6 +148,11 @@ export default function App() {
     navigate('Search');
     setSearchScrollRequest((value) => value + 1);
   }
+  // Only pull up the keyboard on devices with a fine pointer; phones should keep their content visible.
+  function focusSearchField() {
+    if (!window.matchMedia('(pointer: fine)').matches) return;
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus());
+  }
   const [query, search] = useState('');
   const [webSearchBusy, setWebSearchBusy] = useState(false);
   const [searchSubmitted, setSearchSubmitted] = useState(false);
@@ -1255,6 +1260,12 @@ export default function App() {
             );
 
   const lyrics = useLyrics(video ? { ...video, duration: video.duration || duration || undefined } : undefined, lyricsAttempt);
+  const lyricsAvailable = lyrics.status === 'ready' && !lyrics.lyrics.instrumental &&
+    (lyrics.lyrics.synced.length > 0 || lyrics.lyrics.plain.trim().length > 0);
+  function openNowPlaying() {
+    setNowView(lyricsAvailable ? 'lyrics' : 'art');
+    expand(true);
+  }
   const seek = (seconds: number) => {
     setTime(seconds);
     player.current?.seekTo(seconds);
@@ -1613,7 +1624,7 @@ export default function App() {
             <button type="button" className={page === 'Home' ? 'active' : ''} aria-current={page === 'Home' ? 'page' : undefined}
               onClick={() => { expand(false); navigate('Home'); }}><Icon name="home" size={22} /> Home</button>
             <button type="button" className={page === 'Search' ? 'active' : ''} aria-current={page === 'Search' ? 'page' : undefined}
-              onClick={() => { expand(false); navigate('Search'); requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus()); }}><Icon name="search" size={22} /> Search</button>
+              onClick={() => { expand(false); navigate('Search'); focusSearchField(); }}><Icon name="search" size={22} /> Search</button>
             <button type="button" className={page === 'Library' ? 'active' : ''} aria-current={page === 'Library' ? 'page' : undefined}
               onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={22} /> Library</button>
           </nav>
@@ -2728,10 +2739,10 @@ export default function App() {
         <div className="player-track">
           {video ? (
             <>
-              <button type="button" className="player-cover-button" aria-label="Open now playing" onClick={() => { setNowView('art'); expand(true); }}>
+              <button type="button" className="player-cover-button" aria-label="Open now playing" onClick={openNowPlaying}>
                 <Cover src={video.thumbnail_url} className="player-cover" rounded="sm" />
               </button>
-              <button type="button" className="player-meta" onClick={() => { setNowView('art'); expand(true); }}>
+              <button type="button" className="player-meta" onClick={openNowPlaying}>
                 <strong>{video.title}</strong><small>{video.author_name}</small>
               </button>
               <button type="button" className={'icon-button player-like' + (likes.includes(video.id) ? ' is-liked' : '')}
@@ -2782,7 +2793,7 @@ export default function App() {
         <button type="button" className={page === 'Home' ? 'active' : ''} aria-current={page === 'Home' ? 'page' : undefined}
           onClick={() => { expand(false); navigate('Home'); }}><Icon name="home" size={23} /><span>Home</span></button>
         <button type="button" className={page === 'Search' ? 'active' : ''} aria-current={page === 'Search' ? 'page' : undefined}
-          onClick={() => { expand(false); navigate('Search'); requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search-form input')?.focus()); }}><Icon name="search" size={23} /><span>Search</span></button>
+          onClick={() => { expand(false); navigate('Search'); focusSearchField(); }}><Icon name="search" size={23} /><span>Search</span></button>
         <button type="button" className={libraryActive ? 'active' : ''} aria-current={libraryActive ? 'page' : undefined}
           onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={23} /><span>Library</span></button>
       </nav>
