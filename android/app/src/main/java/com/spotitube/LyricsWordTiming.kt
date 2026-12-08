@@ -1,18 +1,11 @@
 package com.spotitube
 
 import java.io.File
-import java.text.Normalizer
-import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal object LyricsWordTiming {
-    private const val LABELS = "-aienoutsrmkldghybpwcvjzf'qx"
     private const val FRAME_SECONDS = 0.02
-    private val cyrillic = "абвгдђежзијклљмнњопрстћуфхцчџш".toList().zip(
-        listOf("a","b","v","g","d","dj","e","z","z","i","j","k","l","lj","m","n","nj","o","p","r","s","t","c","u","f","h","c","c","dz","s")
-    ).toMap()
-    private val wordPattern = Regex("[\\p{L}\\p{M}]+(?:['’][\\p{L}\\p{M}]+)*")
 
     fun generate(
         audio: File,
@@ -44,17 +37,23 @@ internal object LyricsWordTiming {
         for (index in 0 until output.length()) {
             if (canceled()) throw java.util.concurrent.CancellationException()
             val line = output.getJSONObject(index)
-            if (!line.has("time") || line.optJSONArray("words")?.length()?.let { it > 0 } == true) continue
+            val existing = line.optJSONArray("words")
+            if (existing != null && existing.length() > 0) {
+                // Already word-timed (partial lrcmux timing): keep it and continue after it.
+                previousEndFrame = maxOf(previousEndFrame,
+                    (existing.getJSONObject(existing.length() - 1).optDouble("endTime", 0.0) / FRAME_SECONDS).toInt())
+                continue
+            }
+            if (!line.has("time")) continue
             val start = line.getDouble("time")
             val end = (index + 1 until output.length()).asSequence()
                 .map { output.getJSONObject(it).optDouble("time", start) }
                 .firstOrNull { it > start } ?: (start + 8)
-            val words = wordPattern.findAll(line.getString("text")).toList()
-            val tokenGroups = words.map { tokens(it.value) }
-            if (tokenGroups.any { it.isEmpty() }) continue
+            val words = LyricsText.words(line.getString("text"))
+            val tokenGroups = words.map { LyricsText.tokens(it.text) }
+            if (words.isEmpty() || tokenGroups.any { it.isEmpty() }) continue
             val target = tokenGroups.flatten().toIntArray()
-            val (from, spans) = alignLine(emissions, target, start, end, previousEndFrame, 0.25, canceled)
-                ?: alignLine(emissions, target, start, end, previousEndFrame, 1.5, canceled)
+            val (from, spans) = alignLine(emissions, target, start, end, previousEndFrame, canceled)
                 ?: continue
             previousEndFrame = from + spans.last().endFrame
             val text = line.getString("text")
@@ -64,8 +63,8 @@ internal object LyricsWordTiming {
                 val first = spans[cursor]
                 cursor += tokenGroups[wordIndex].size
                 val last = spans[cursor - 1]
-                val textStart = if (wordIndex == 0) 0 else word.range.first
-                val textEnd = words.getOrNull(wordIndex + 1)?.range?.first ?: text.length
+                val textStart = if (wordIndex == 0) 0 else word.index
+                val textEnd = words.getOrNull(wordIndex + 1)?.index ?: text.length
                 result.put(JSONObject().put("text", text.substring(textStart, textEnd))
                     .put("time", (from + first.startFrame) * FRAME_SECONDS)
                     .put("endTime", (from + last.endFrame) * FRAME_SECONDS))
@@ -75,50 +74,94 @@ internal object LyricsWordTiming {
         return output
     }
 
+    /**
+     * Align one line inside a window around its timestamp. Narrow windows cut the vocal
+     * head and still look confident, while wide ones can match the neighbouring line's
+     * vocals, so every attempt is scored and the best plausible one wins.
+     */
     private fun alignLine(
         emissions: List<FloatArray>,
         tokens: IntArray,
         start: Double,
         end: Double,
         previousEndFrame: Int,
-        padding: Double,
         canceled: () -> Boolean,
     ): Pair<Int, List<LyricsAlignment.Span>>? {
-        val from = ((start - padding) / FRAME_SECONDS).toInt().coerceIn(previousEndFrame, emissions.size)
-        val to = (minOf(end + padding, start + 15) / FRAME_SECONDS).toInt().coerceIn(from, emissions.size)
-        val spans = LyricsAlignment.align(emissions.subList(from, to).toTypedArray(), tokens, canceled = canceled)
-            ?: return null
-        if (spans.isEmpty() || spans.map { it.meanLogProbability }.average() < -4.0) return null
-        return from to spans
+        val expected = tokens.size * 0.12 + 0.8
+        var best: Pair<Int, List<LyricsAlignment.Span>>? = null
+        var bestScore = Double.NEGATIVE_INFINITY
+        fun attempt(fromSeconds: Double, toSeconds: Double) {
+            val from = (fromSeconds / FRAME_SECONDS).toInt().coerceIn(previousEndFrame, emissions.size)
+            val to = (toSeconds / FRAME_SECONDS).toInt().coerceIn(from, emissions.size)
+            if (to - from < 2) return
+            val spans = LyricsAlignment.align(
+                emissions.subList(from, to).toTypedArray(), tokens, canceled = canceled,
+            ) ?: return
+            if (spans.isEmpty()) return
+            val mean = spans.map { it.meanLogProbability }.average()
+            if (mean < -4.0) return
+            val duration = (spans.last().endFrame - spans.first().startFrame) * FRAME_SECONDS
+            if (duration > expected * 1.7 + 0.8) return
+            if (mean > bestScore) {
+                bestScore = mean
+                best = from to spans
+            }
+        }
+        for (pad in listOf(0.25, 1.5, 3.0)) {
+            attempt(
+                maxOf(start - pad, previousEndFrame * FRAME_SECONDS),
+                minOf(end, start + expected + pad),
+            )
+        }
+        // A tighter window still fits the line when the widest one reached a neighbour.
+        attempt(
+            maxOf(start - 3.0, previousEndFrame * FRAME_SECONDS),
+            minOf(end, start + expected + 0.5),
+        )
+        return best
     }
 
+    /**
+     * Give every plain line a timestamp. Confident global spans are used where possible;
+     * the rest are estimated proportionally, so one bad line no longer discards the song.
+     */
     private fun anchorPlainLyrics(
         lines: JSONArray,
         emissions: List<FloatArray>,
         canceled: () -> Boolean,
     ) {
         val groups = (0 until lines.length()).map { index ->
-            wordPattern.findAll(lines.getJSONObject(index).getString("text"))
-                .flatMap { tokens(it.value) }.toList()
+            LyricsText.words(lines.getJSONObject(index).getString("text")).map { LyricsText.tokens(it.text) }
         }
-        require(groups.all { it.isNotEmpty() }) { "Could not tokenize every line" }
-        val spans = LyricsAlignment.align(emissions.toTypedArray(), groups.flatten().toIntArray(), canceled = canceled)
-            ?: error("No complete alignment")
+        val estimates = LyricsLineTimes.estimate(
+            groups.map { group -> group.sumOf { it.size } }, emissions.size * FRAME_SECONDS,
+        )
+        val tokenizable = groups.all { group -> group.all { it.isNotEmpty() } }
+        val target = groups.flatten().flatten()
+        val all = if (tokenizable && target.isNotEmpty()) {
+            LyricsAlignment.align(emissions.toTypedArray(), target.toIntArray(), canceled = canceled)
+        } else null
         var cursor = 0
         for ((index, group) in groups.withIndex()) {
-            val line = spans.subList(cursor, cursor + group.size)
-            cursor += group.size
-            val frames = line.last().endFrame - line.first().startFrame
-            check(line.map { it.meanLogProbability }.average() >= -4.0 && frames * FRAME_SECONDS <= 15) {
-                "Could not place every line confidently"
+            val line = lines.getJSONObject(index)
+            val flat = group.flatten()
+            var placed: Double? = null
+            if (all != null && flat.isNotEmpty()) {
+                val spans = all.subList(cursor, cursor + flat.size)
+                cursor += flat.size
+                val frames = spans.last().endFrame - spans.first().startFrame
+                if (spans.map { it.meanLogProbability }.average() >= -4.0 && frames * FRAME_SECONDS <= 15) {
+                    placed = spans.first().startFrame * FRAME_SECONDS
+                }
             }
-            lines.getJSONObject(index).put("time", line.first().startFrame * FRAME_SECONDS)
+            line.put("time", placed ?: estimates[index])
         }
-    }
-
-    private fun tokens(word: String): List<Int> {
-        val romanized = word.lowercase(Locale.ROOT).map { cyrillic[it] ?: it.toString() }.joinToString("")
-        val normalized = Normalizer.normalize(romanized.replace("đ", "dj").replace('’', '\''), Normalizer.Form.NFD)
-        return normalized.map { LABELS.indexOf(it) }.filter { it > 0 }
+        // Estimated and aligned times must stay ordered for the UI.
+        var last = 0.0
+        for (index in 0 until lines.length()) {
+            val line = lines.getJSONObject(index)
+            val time = line.getDouble("time")
+            if (time < last) line.put("time", last) else last = time
+        }
     }
 }

@@ -45,7 +45,8 @@ internal object LyricsTimingJobs {
     private fun resultFile(context: Context, id: String, lyrics: String): File {
         val key = MessageDigest.getInstance("SHA-256").digest((id + "\n" + lyrics).toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return File(context.noBackupFilesDir, "lyrics-timing-1-" + key + ".json")
+        // v2: romanization and partial alignment changed the timing format.
+        return File(context.noBackupFilesDir, "lyrics-timing-2-" + key + ".json")
     }
 
     @JvmStatic fun request(context: Context, id: String, lyrics: String): String =

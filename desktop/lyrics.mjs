@@ -20,7 +20,8 @@ export function createLyricsJobs(directory, localAudio, remoteAudio) {
     } catch { return undefined; }
   }
   let controller, status = {};
-  const key = ({ id, lines }) => createHash('sha256').update(id + '\n' + lines).digest('hex');
+  // v2 key: romanization and partial alignment changed the timing format.
+  const key = ({ id, lines }) => createHash('sha256').update('v2\n' + id + '\n' + lines).digest('hex');
   const valid = args => validId(args.id) && typeof args.lines === 'string' && args.lines.length <= 200000;
   const result = args => path.join(directory, key(args) + '.json');
   const installed = async () => await length(model) === size;

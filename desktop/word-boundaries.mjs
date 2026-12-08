@@ -4,7 +4,7 @@ export function applyWordBoundaries(lines, heard, wordsFor, tokensFor) {
   const reference = lines.flatMap((line, row) => {
     const words = wordsFor(line.text);
     return words.map((word, i) => ({
-      row, key: key(word[0]), text: line.text.slice(i ? word.index : 0, words[i + 1]?.index),
+      row, key: key(word.text ?? word[0]), text: line.text.slice(i ? word.index : 0, words[i + 1]?.index),
     }));
   });
   const words = heard.map(word => ({ ...word, key: key(word.text) }));

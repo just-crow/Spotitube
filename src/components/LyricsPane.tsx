@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { chooseLyrics, searchLyricsMatches, type LyricsMatch } from '../lib/lyrics';
+import { readOffset, writeOffset } from '../lib/lyrics-offset';
 import type { Video, LyricWord, LyricLine } from '../types';
 import type { LyricsState } from '../hooks/useLyrics';
 
@@ -140,6 +141,11 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   const [offset, setOffset] = useState(0);
   const activeRef = useRef<HTMLParagraphElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  function changeOffset(next: number) {
+    const rounded = Math.round(next * 10) / 10;
+    setOffset(rounded);
+    if (video) writeOffset(video.id, rounded);
+  }
   useEffect(() => {
     const container = listRef.current;
     if (!container) return;
@@ -154,7 +160,11 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return () => resize.disconnect();
   }, [state, chosen, fullscreen, following]);
   const manualUntil = useRef(0);
-  useEffect(() => { setOffset(0); manualUntil.current = 0; setFollowing(true); }, [video?.id]);
+  useEffect(() => {
+    setOffset(video?.id ? readOffset(video.id) : 0);
+    manualUntil.current = 0;
+    setFollowing(true);
+  }, [video?.id]);
 
   const displayState: LyricsState = chosen ? { status: 'ready', lyrics: chosen.lyrics } : state;
   state = displayState;
@@ -214,8 +224,13 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     else setJob({ stage: 'Could not start word timing. Try again after the current job finishes.', progress: 0 });
   }
   const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Checking word boundaries with Whisper', 'Waiting to resume analysis'].includes(job.stage);
-  const timingControl = bridge?.startLyricsTiming && video && input.length > 0 &&
-    !sourceLines.some(line => line.words?.length) && (
+  // Offer timing whenever any lyric line still lacks words, so partial lrcmux timing
+  // can be completed instead of hiding the control after the first word-timed line.
+  const needsTiming = sourceLines.length
+    ? sourceLines.some(line => /\p{L}/u.test(line.text) && !line.words?.length)
+    : /\p{L}/u.test(plain);
+  const someTimed = sourceLines.some(line => line.words?.length);
+  const timingControl = bridge?.startLyricsTiming && video && input.length > 0 && needsTiming && (
       <div className="lyrics-match-toggle">
         {generating ? <button onClick={() => bridge?.cancelLyricsTiming?.()}>Cancel word timing</button> :
           <button onClick={async () => {
@@ -223,7 +238,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
             const audio = !(await bridge?.lyricsAudioDownloaded?.(video.id));
             if (model || audio) setTimingPrompt({ id: video.id, key, model, audio });
             else startTiming(video.id);
-          }}>{lines !== sourceLines ? 'Regenerate word timing' : 'Generate word timing'}</button>}
+          }}>{lines !== sourceLines ? 'Regenerate word timing' : someTimed ? 'Complete word timing' : 'Generate word timing'}</button>}
         {job.stage && <span role="status">{job.stage}{job.progress > 0 ? ' · ' + Math.round(job.progress * 100) + '%' : ''}</span>}
       </div>
     );
@@ -309,7 +324,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       setChosen({ title: video.title, artist: video.author_name, duration: video.duration ?? 0, lyrics });
       setPasteFor(undefined);
       setPasteText('');
-      setOffset(0);
+      changeOffset(0);
     }}>
       <label htmlFor="lyrics-paste-text">Lyrics for this recording</label>
       <textarea id="lyrics-paste-text" rows={6} maxLength={20000} value={pasteText}
@@ -333,7 +348,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       {searchError && <p role="alert">{searchError}</p>}
       {matches.map((match, index) => <button type="button" key={index} onClick={() => {
         if (video) chooseLyrics(video.id, match.lyrics);
-        setChosen(match); setSearching(false); setOffset(0);
+        setChosen(match); setSearching(false); changeOffset(0);
       }}>{match.title} · {match.artist} · {Math.floor(match.duration / 60)}:{String(match.duration % 60).padStart(2, '0')} · {match.lyrics.synced.length ? 'Synced' : 'Unsynced'}</button>)}
     </form>}
       </div>
@@ -441,12 +456,21 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       <div className="lyrics-footer">
         <span>{state.lyrics.source || 'lrclib.net'}</span>
         <details className="lyrics-offset"><summary>Timing</summary>
-          <button type="button" onClick={() => setOffset((value) => Math.round((value - 0.5) * 10) / 10)}>
+          <button type="button" onClick={() => changeOffset(offset - 0.5)}>
             −0.5s
           </button>
+          <button type="button" onClick={() => changeOffset(offset - 0.1)}>
+            −0.1s
+          </button>
           <span>{offset.toFixed(1)}s</span>
-          <button type="button" onClick={() => setOffset((value) => Math.round((value + 0.5) * 10) / 10)}>
+          <button type="button" onClick={() => changeOffset(offset + 0.1)}>
+            +0.1s
+          </button>
+          <button type="button" onClick={() => changeOffset(offset + 0.5)}>
             +0.5s
+          </button>
+          <button type="button" onClick={() => changeOffset(0)}>
+            Reset
           </button>
         </details>
       </div>

@@ -1013,6 +1013,8 @@ small { font-size: 12px; }
 .lyrics-offset summary { cursor: pointer; min-height: 40px; display: inline-flex; align-items: center; padding: 0 8px; border-radius: 6px; }
 .lyrics-offset button { padding: 6px; border-radius: 4px; background: #ffffff08; margin-top: 5px; }
 .lyrics-offset span { padding: 0 6px; }
+.lyrics-offset[open] { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px; max-width: 100%; }
+.lyrics-offset[open] summary { flex-basis: 100%; justify-content: flex-end; }
 .lyrics-plain { padding: 20px 10px; text-align: center; }
 .lyrics-plain p { margin: 0 0 18px; color: #e6e6e6; font-size: clamp(20px, 2.6vw, 28px); font-weight: 700; line-height: 1.5; }
 .lyrics-status { height: auto; min-height: 240px; overflow: visible; display: flex; flex-direction: column; gap: 12px; }
