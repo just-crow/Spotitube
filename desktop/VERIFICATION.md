@@ -46,3 +46,31 @@ Verified locally on Windows x64, November 8, 2026:
 - Six automated tests cover three concurrent downloads plus queued items, duplicates, cancel/retry, interrupted/corrupt transfers, persistence, offline range requests, origin rejection, stable queue identities, rapid track changes, paused preparation, automatic transitions, and repeat.
 
 Limits: the installer is unsigned; its interactive installation wizard and Windows upgrades have not been exercised. Live playlist pagination, account Sync, OS media keys, prolonged weak-network behavior, and audio output across different sound devices have not received a full end-to-end regression on Windows. Three-download concurrency uses a deterministic local fixture server; one real YouTube download was verified. Linux and macOS builds are not delivered. The Android update feed is unchanged.
+
+## Faster stream resolution (desktop 1.0.7 follow-up)
+
+Music fetch was slow because every track paid three serial costs: a full yt-dlp
+extraction, a hardcoded 3.1-second activation sleep, and a cache that expired
+after five minutes even though googlevideo URLs carry roughly six hours of
+validity. Android re-extracted on every play with no cache at all.
+
+Changes, measured against live YouTube on the build machine:
+
+- The fixed activation sleep is now a probe loop: probe, retry every 350 ms for
+  up to 4.5 s, stop at the first ready response. Fresh URLs usually answer on
+  the first or second probe, removing about 2.5 s from every cold start.
+- The stream cache now follows the URL's own `expire` parameter (10-minute
+  safety margin, capped at five hours) instead of five minutes, and is
+  persisted to `stream-cache.json` in userData, so replays skip extraction
+  across app restarts.
+- A stale address that returns 403 mid-playback triggers exactly one silent
+  re-resolve and retries the range request instead of surfacing an error.
+- Android resolves into the same kind of URL cache, invalidated on the retry
+  path, so replays, repeat mode and queue edits no longer re-extract.
+
+Measured: desktop cold resolve 7,735 ms with warm repeat 0 ms (cache hit, was a
+second full extraction). Android cold-to-playing 3,695 ms / 3,595 ms for two
+fresh tracks, warm repeats 70 ms and 85 ms — replays went from another full
+extraction to under 100 ms. Twenty-four automated tests pass, including new
+coverage for the probe loop, expiry-derived cache lifetime, the disk cache
+round trip, and the 403 recovery path.

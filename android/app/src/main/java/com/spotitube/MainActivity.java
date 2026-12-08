@@ -454,6 +454,8 @@ public final class MainActivity extends Activity {
             title = item.title;
             artist = item.artist;
         }
+        // The retry exists because the old address failed; never hand it back.
+        NewPipeAudioResolver.invalidate(id);
         queuePool.execute(() -> {
             MediaItem media = null;
             try {

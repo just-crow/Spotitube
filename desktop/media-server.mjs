@@ -43,7 +43,19 @@ export async function createMediaServer(catalog, downloads, fetcher) {
         const timeout = setTimeout(() => controller.abort(), 12000);
         timeout.unref?.();
         let response;
-        try { response = await fetcher(stream.url, { headers: { ...stream.headers, Range: range }, signal: controller.signal }); }
+        try {
+          response = await fetcher(stream.url, { headers: { ...stream.headers, Range: range }, signal: controller.signal });
+          if (response.status === 403) {
+            // The cached address expired or was revoked: extract a fresh one
+            // once and retry, so playback recovers instead of erroring out.
+            await response.body?.cancel();
+            const fresh = await catalog.resolve(match[1], true);
+            timeout.refresh();
+            if (fresh.url !== stream.url) {
+              response = await fetcher(fresh.url, { headers: { ...fresh.headers, Range: range }, signal: controller.signal });
+            }
+          }
+        }
         catch (error) { clearTimeout(timeout); throw error; }
         for (const key of ['content-type', 'content-length', 'content-range', 'accept-ranges']) if (response.headers.has(key)) headers[key] = response.headers.get(key);
         try {

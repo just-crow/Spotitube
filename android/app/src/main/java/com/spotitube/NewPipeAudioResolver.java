@@ -288,7 +288,34 @@ final class NewPipeAudioResolver {
         return out.toString();
     }
 
+    /** Resolved audio addresses, kept until shortly before YouTube expires them. */
+    private static final java.util.Map<String, CachedStream> streamCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class CachedStream {
+        final String url;
+        final long until;
+        CachedStream(String url, long until) { this.url = url; this.until = until; }
+    }
+
+    static void invalidate(String id) { streamCache.remove(id); }
+
+    /** googlevideo URLs carry their own expiry; trust it minus a safety margin. */
+    private static void remember(String id, String url) {
+        long until = System.currentTimeMillis() + 5 * 60_000L;
+        try {
+            String expire = android.net.Uri.parse(url).getQueryParameter("expire");
+            if (expire != null) {
+                long expiresAt = Long.parseLong(expire) * 1000L - 600_000L;
+                until = Math.max(until, Math.min(expiresAt, System.currentTimeMillis() + 5 * 3600_000L));
+            }
+        } catch (Exception ignored) { /* A malformed expiry keeps the short cache. */ }
+        if (streamCache.size() > 300) streamCache.clear();
+        streamCache.put(id, new CachedStream(url, until));
+    }
+
     static String resolve(String id) throws Exception {
+        CachedStream cached = streamCache.get(id);
+        if (cached != null && cached.until > System.currentTimeMillis()) return cached.url;
         StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=" + id);
         AudioStream best = null;
         for (AudioStream stream : info.getAudioStreams()) {
@@ -296,7 +323,9 @@ final class NewPipeAudioResolver {
                 && (best == null || stream.getAverageBitrate() > best.getAverageBitrate())) best = stream;
         }
         if (best == null) throw new java.io.IOException("No direct audio stream");
-        return best.getContent();
+        String url = best.getContent();
+        remember(id, url);
+        return url;
     }
 }
 

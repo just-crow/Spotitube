@@ -35,3 +35,24 @@ test('online open-ended requests are bounded and retain upstream content ranges'
     assert.equal(response.headers.get('content-range'), 'bytes 0-4/1000000');
   } finally { server.close(); }
 });
+
+test('an expired cached address re-resolves once and recovers instead of failing', async () => {
+  const addresses = ['https://test.googlevideo.com/stale', 'https://test.googlevideo.com/fresh'];
+  let refreshes = 0;
+  const catalog = {
+    resolve: async (_id, refresh) => {
+      if (refresh) refreshes++;
+      return { url: refresh ? addresses[1] : addresses[0], headers: {} };
+    },
+  };
+  const server = await createMediaServer(catalog, { local: () => null }, async (url) => {
+    if (String(url).endsWith('/stale')) return new Response('', { status: 403 });
+    return new Response('audio', { status: 206, headers: { 'Content-Type': 'audio/webm' } });
+  });
+  try {
+    const response = await fetch(server.url('aaaaaaaaaaa'));
+    assert.equal(await response.text(), 'audio');
+    assert.equal(response.status, 206);
+    assert.equal(refreshes, 1);
+  } finally { server.close(); }
+});

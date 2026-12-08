@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -10,7 +11,46 @@ export const video = item => ({
 });
 
 export class Catalog {
-  constructor(tools, { fetcher = fetch, activationDelayMs = 3100 } = {}) { this.tools = tools; this.streams = new Map(); this.pending = new Map(); this.children = new Set(); this.details = new Map(); this.fetcher = fetcher; this.activationDelayMs = activationDelayMs; }
+  constructor(tools, { fetcher = fetch, activationDelayMs = 350, cachePath } = {}) {
+    this.tools = tools;
+    this.streams = new Map();
+    this.pending = new Map();
+    this.children = new Set();
+    this.details = new Map();
+    this.fetcher = fetcher;
+    // Freshly minted googlevideo URLs briefly return 403. Instead of a fixed
+    // sleep we probe right away and retry until the stream answers, which is
+    // usually within the first second.
+    this.activationDelayMs = activationDelayMs;
+    this.cachePath = cachePath;
+    this.saveTimer;
+    this.restore();
+  }
+  restore() {
+    if (!this.cachePath) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.cachePath, 'utf8'));
+      const now = Date.now();
+      for (const [id, stream] of Object.entries(parsed || {})) {
+        if (stream && stream.url && stream.until > now) this.streams.set(id, stream);
+      }
+    } catch { /* Missing or corrupt cache starts empty. */ }
+  }
+  save() {
+    if (!this.cachePath) return;
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      try {
+        // Keep the freshest entries so the file stays small.
+        const entries = [...this.streams.entries()]
+          .filter(([, stream]) => stream.until > Date.now())
+          .sort((a, b) => b[1].until - a[1].until)
+          .slice(0, 200);
+        fs.writeFileSync(this.cachePath, JSON.stringify(Object.fromEntries(entries)));
+      } catch { /* A full disk must not break playback. */ }
+    }, 800);
+    this.saveTimer.unref?.();
+  }
   run(args, { signal, timeout = 65000 } = {}) {
     return new Promise((resolve, reject) => {
       const child = execFile(path.join(this.tools, 'yt-dlp.exe'), [
@@ -69,29 +109,52 @@ export class Catalog {
     if (refresh) this.streams.delete(id);
     const cached = this.streams.get(id);
     if (cached && cached.until > Date.now()) return cached;
-    if (!refresh && !signal && this.pending.has(id)) return this.pending.get(id);
+    // Concurrent callers share one extraction, even when one of them asked for
+    // a refresh: both want the same brand-new address.
+    if (!signal && this.pending.has(id)) return this.pending.get(id);
     const started = Date.now();
     const promise = this.run(['--socket-timeout', '8', '--retries', '0', '--no-playlist', '-f', 'bestaudio[protocol=https]/bestaudio', '--dump-single-json', '--', `https://www.youtube.com/watch?v=${id}`], { signal, timeout: 20000 }).then(async data => {
       const url = new URL(data.url);
       if (url.protocol !== 'https:' || !(url.hostname.endsWith('.googlevideo.com'))) throw new Error('No supported audio stream is available.');
-      // YouTube requires a short wait before a newly generated media URL is usable.
-      // Retrying extraction immediately creates another not-yet-ready URL.
-      await delay(this.activationDelayMs, undefined, { signal });
-      let ready = false;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      // A freshly generated URL is unusable for a moment (403). Probe in a
+      // tight loop instead of sleeping a fixed 3+ seconds: most URLs answer
+      // within the first probe or two.
+      if (this.activationDelayMs > 0) await delay(this.activationDelayMs, undefined, { signal });
+      const deadline = Date.now() + 4500;
+      let ready = false, lastStatus = 0;
+      for (let attempt = 0; ; attempt++) {
         signal?.throwIfAborted();
-        const probeSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
-        const response = await this.fetcher(url.href, { headers: { ...data.http_headers, Range: 'bytes=0-1023' }, signal: probeSignal });
-        ready = (response.status === 200 || response.status === 206) && /^(audio|video|application\/octet-stream)/i.test(response.headers.get('content-type') || '');
-        await response.body?.cancel();
-        if (ready) break;
-        if (attempt === 0 && [403, 429, 503].includes(response.status)) await delay(1200, undefined, { signal });
-        else throw new Error(`The audio server rejected this stream (${response.status}).`);
+        try {
+          const probeSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
+          const response = await this.fetcher(url.href, { headers: { ...data.http_headers, Range: 'bytes=0-1023' }, signal: probeSignal });
+          lastStatus = response.status;
+          await response.body?.cancel();
+          if ((lastStatus === 200 || lastStatus === 206) && /^(audio|video|application\/octet-stream)/i.test(response.headers.get('content-type') || '')) { ready = true; break; }
+          if (![403, 429, 503].includes(lastStatus)) break;
+        } catch (error) {
+          if (error.name === 'AbortError' || signal?.aborted) throw error;
+          lastStatus = 0; // The probe itself timed out; the URL may still activate.
+        }
+        if (Date.now() >= deadline) break;
+        await delay(350, undefined, { signal });
       }
-      if (!ready) throw new Error('The audio stream is not ready. Please retry.');
+      if (!ready) {
+        throw lastStatus
+          ? new Error(`The audio server rejected this stream (${lastStatus}).`)
+          : new Error('The audio stream is not ready. Please retry.');
+      }
       signal?.throwIfAborted();
-      const stream = { url: url.href, headers: data.http_headers || {}, format: `${data.acodec || 'audio'} · ${Math.round(data.abr || 0)} kbps`, until: Math.min(Date.now() + 5 * 60000, (Number(url.searchParams.get('expire')) || Infinity) * 1000 - 60000), prepareMs: Date.now() - started };
+      // googlevideo URLs stay valid for hours, and their expiry ships in the
+      // URL itself. Trust it (with a safety margin) instead of a fixed
+      // five-minute cache, so replays skip extraction entirely.
+      const expiresAt = (Number(url.searchParams.get('expire')) || 0) * 1000;
+      const until = Math.max(
+        Date.now() + 5 * 60000,
+        Math.min(expiresAt ? expiresAt - 10 * 60000 : Infinity, Date.now() + 5 * 3600000),
+      );
+      const stream = { url: url.href, headers: data.http_headers || {}, format: `${data.acodec || 'audio'} · ${Math.round(data.abr || 0)} kbps`, until, prepareMs: Date.now() - started };
       this.streams.set(id, stream);
+      this.save();
       return stream;
     });
     if (!signal) this.pending.set(id, promise);

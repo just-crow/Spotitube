@@ -23,7 +23,7 @@ const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inl
 
 if (locked) app.whenReady().then(async () => {
   updates = new DesktopUpdater(electronUpdater.autoUpdater, { packaged: app.isPackaged && !process.env.SPOTITUBE_DESKTOP_TEST_PROFILE, version: app.getVersion(), changed: state => { if (window && !window.isDestroyed()) window.webContents.send('desktop-update', state); } });
-  catalog = new Catalog(tools, { fetcher: (url, init) => net.fetch(url, init) });
+  catalog = new Catalog(tools, { fetcher: (url, init) => net.fetch(url, init), cachePath: path.join(app.getPath('userData'), 'stream-cache.json') });
   downloads = new Downloads(path.join(app.getPath('userData'), 'downloads'), catalog, jobs => { if (window && !window.isDestroyed()) window.webContents.send('downloads', jobs); }, (url, init) => net.fetch(url, init));
   mediaServer = await createMediaServer(catalog, downloads, (url, init) => net.fetch(url, init));
   protocol.handle('spotitube', async request => {
