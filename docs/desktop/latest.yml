@@ -1,8 +1,8 @@
-version: 1.0.8
+version: 1.0.9
 files:
-  - url: https://github.com/just-crow/Spotitube/releases/download/desktop-v1.0.8/Spotitube-Setup-1.0.8.exe
-    sha512: F7RS1o6m+vqiFP+6W1tQ6VgY1Lrf2VlioDqchWxNuKZtv5qEbFUIN00TW0jRQMpHHkVjCOP3uwBG3jWkTBndyw==
-    size: 275108955
-path: https://github.com/just-crow/Spotitube/releases/download/desktop-v1.0.8/Spotitube-Setup-1.0.8.exe
-sha512: F7RS1o6m+vqiFP+6W1tQ6VgY1Lrf2VlioDqchWxNuKZtv5qEbFUIN00TW0jRQMpHHkVjCOP3uwBG3jWkTBndyw==
-releaseDate: '2026-12-08T20:50:32.755Z'
+  - url: https://github.com/just-crow/Spotitube/releases/download/desktop-v1.0.9/Spotitube-Setup-1.0.9.exe
+    sha512: ssu3QBY0xSNvZXUhqjFwydy9I/xpfUwAGZ/8wE2hujh+NZx0z/mieR2NI55vQsPkfnDFokspzy4w0HkRT5FDBw==
+    size: 275272143
+path: https://github.com/just-crow/Spotitube/releases/download/desktop-v1.0.9/Spotitube-Setup-1.0.9.exe
+sha512: ssu3QBY0xSNvZXUhqjFwydy9I/xpfUwAGZ/8wE2hujh+NZx0z/mieR2NI55vQsPkfnDFokspzy4w0HkRT5FDBw==
+releaseDate: '2026-12-08T21:59:01.937Z'
