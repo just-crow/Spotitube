@@ -42,6 +42,8 @@ import { LyricsPane } from './components/LyricsPane';
 import { Icon } from './components/Icon';
 import { Cover, LikedCover, PlaylistCover } from './components/Cover';
 import { Modal } from './components/Modal';
+import { Wrapped } from './components/Wrapped';
+import { deriveYear, flushWrapped, trackListening, trackPlay } from './lib/wrapped';
 
 const SYNC_ERRORS: Record<string, string> = {
   failed: 'Google sign-in did not complete. Try Connect YouTube again.',
@@ -169,6 +171,8 @@ export default function App() {
   useEffect(() => { write('spotitube-repeat', repeat); }, [repeat]);
   const [removeDownload, setRemoveDownload] = useState<Video>();
   const [expanded, expand] = useState(false);
+  const [wrappedOpen, setWrappedOpen] = useState(false);
+  const [wrappedYear, setWrappedYear] = useState(() => new Date().getFullYear());
   const [editingTracks, setEditingTracks] = useState(false);
   // Leaving a page dismisses the full-screen player sheet.
   useEffect(() => { expand(false); }, [page]);
@@ -176,7 +180,8 @@ export default function App() {
     const back = (event: Event) => {
       const dialog = document.querySelector<HTMLDialogElement>('dialog[open]');
       const closeLyrics = document.querySelector<HTMLButtonElement>('.lyrics-fullscreen .lyrics-expand');
-      if (dialog) dialog.close();
+      if (wrappedOpen) setWrappedOpen(false);
+      else if (dialog) dialog.close();
       else if (closeLyrics) closeLyrics.click();
       else if (removeDownload) setRemoveDownload(undefined);
       else if (blockTarget) setBlockTarget(undefined);
@@ -187,7 +192,7 @@ export default function App() {
     };
     window.addEventListener('spotitube-back', back);
     return () => window.removeEventListener('spotitube-back', back);
-  }, [page, expanded, removeDownload, blockTarget]);
+  }, [page, expanded, removeDownload, blockTarget, wrappedOpen]);
   useEffect(() => {
     if (!expanded) return;
     const close = (event: KeyboardEvent) => {
@@ -207,18 +212,35 @@ export default function App() {
     const elapsed = (at - previous.at) / 1000;
     const delta = time - previous.time;
     const same = current.key === previous.key;
-    const total = (same ? previous.total : 0) +
-      (same && playing && previous.playing && delta > 0 && delta <= elapsed + 0.15 ? delta : 0);
+    // Only forward progress between two playing samples counts as real listening.
+    const added = same && playing && previous.playing && delta > 0 && delta <= elapsed + 0.15 ? delta : 0;
+    const total = (same ? previous.total : 0) + added;
     const counted = same && previous.counted;
     listenSample.current = { key: current.key, time, at, total, counted, playing };
+    if (added > 0) trackListening(current.video, added);
     if (!counted && duration > 0 && total >= Math.min(30, duration / 2)) {
       listenSample.current.counted = true;
+      trackPlay(current.video);
       const now = Date.now();
       setListens((items) => [{ video: current.video, at: now }, ...items.filter(
         (item) => now - item.at < 30 * 86400_000,
       )].slice(0, 5000));
     }
   }, [current, playing, time, duration]);
+
+  // Never lose the last few seconds of a session to an app switch or reload.
+  useEffect(() => {
+    const flush = () => flushWrapped();
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', flush);
+      flushWrapped();
+    };
+  }, []);
   const topTracks = new Map<string, { video: Video; count: number }>();
   for (const item of listens) {
     if (Date.now() - item.at >= 30 * 86400_000) continue;
@@ -1266,6 +1288,71 @@ export default function App() {
     setNowView(lyricsAvailable ? 'lyrics' : 'art');
     expand(true);
   }
+  function openWrapped() {
+    flushWrapped();
+    const year = new Date().getFullYear();
+    setWrappedYear(year);
+    // Real Wrapped opens with a song already playing. The tap on this button
+    // is the user gesture that unlocks audio, so start the #1 track here.
+    const top = deriveYear(year, playlists).tracks[0];
+    if (top) playSoundtrack(top);
+    setWrappedOpen(true);
+  }
+  function playSoundtrack(track: { id: string; title: string; artist: string; thumb: string }) {
+    if (video?.id === track.id) {
+      if (!playing) player.current?.playVideo?.();
+      return;
+    }
+    const found = videos.find((item) => item.id === track.id);
+    const target: Video = found ?? {
+      id: track.id,
+      title: track.title,
+      author_name: track.artist,
+      thumbnail_url: track.thumb,
+    };
+    playVideo(target, [target]);
+  }
+  function handleSoundtrack(track: { id: string; title: string; artist: string; thumb: string } | null) {
+    if (!track) {
+      player.current?.pauseVideo?.();
+      return;
+    }
+    playSoundtrack(track);
+  }
+  function playWrappedTrack(track: { id: string; title: string; artist: string; thumb: string }) {
+    const found = videos.find((item) => item.id === track.id);
+    const target: Video = found ?? {
+      id: track.id,
+      title: track.title,
+      author_name: track.artist,
+      thumbnail_url: track.thumb,
+    };
+    setWrappedOpen(false);
+    playVideo(target, [target]);
+  }
+  function saveWrappedPlaylist(tracks: { id: string; title: string; artist: string; thumb: string; duration?: number }[]) {
+    if (!tracks.length) return;
+    const name = `Your Top Songs ${wrappedYear}`;
+    const ids = Array.from(new Set(tracks.map((track) => track.id)));
+    const missing = tracks.filter((track) => !videos.some((item) => item.id === track.id))
+      .filter((track, index, list) => list.findIndex((row) => row.id === track.id) === index)
+      .map((track) => ({
+        id: track.id,
+        title: track.title,
+        author_name: track.artist,
+        thumbnail_url: track.thumb,
+        duration: track.duration,
+      }));
+    if (missing.length) save((list) => [...missing, ...list]);
+    setPlaylists((items) => {
+      const existing = items.find((item) => !item.source && item.name === name);
+      if (existing) {
+        return items.map((item) => item.id === existing.id ? withPlaylistIds({ ...item, name }, ids, Date.now()) : item);
+      }
+      return [...items, withPlaylistIds({ id: uuid(), name, ids: [] }, ids, Date.now())];
+    });
+    setActionMessage(`${name} saved to your library`);
+  }
   const seek = (seconds: number) => {
     setTime(seconds);
     player.current?.seekTo(seconds);
@@ -1610,6 +1697,7 @@ export default function App() {
                 </div>
               </div>
               <button type="button" onClick={() => { closeAccountMenu(); navigate('Sync'); }}><Icon name="device" size={18} /> Account &amp; sync</button>
+              <button type="button" onClick={() => { closeAccountMenu(); openWrapped(); }}><Icon name="sparkle" size={18} /> Wrapped {new Date().getFullYear()}</button>
               <button type="button" onClick={() => { closeAccountMenu(); navigate('Settings'); }}><Icon name="settings" size={18} /> Settings</button>
               {isNative && <button type="button" onClick={() => { closeAccountMenu(); navigate('Offline'); }}><Icon name="download" size={18} /> Downloads</button>}
               <button type="button" onClick={() => { closeAccountMenu(); navigate('Liked videos'); }}><Icon name="heart" size={18} /> Liked Songs</button>
@@ -1694,6 +1782,16 @@ export default function App() {
                 <h1>{greeting}</h1>
                 <p>Pick up where you left off or find something new.</p>
               </header>
+
+              <button type="button" className="wrapped-hero" onClick={openWrapped}>
+                <span className="wrapped-hero-orb" aria-hidden="true"><i /><i /><i /></span>
+                <span className="wrapped-hero-copy">
+                  <small>{new Date().toLocaleDateString(undefined, { month: 'long' })} · Year in review</small>
+                  <strong>{listens.length ? `Your ${new Date().getFullYear()} Wrapped is ready` : `Start your ${new Date().getFullYear()} Wrapped`}</strong>
+                  <span>Minutes, top artists, top songs and the sound of your year.</span>
+                </span>
+                <span className="wrapped-hero-cta">Open <Icon name="chevron-right" size={16} /></span>
+              </button>
 
               {resume && !video && (
                 <div className="resume-card">
@@ -2797,6 +2895,19 @@ export default function App() {
         <button type="button" className={libraryActive ? 'active' : ''} aria-current={libraryActive ? 'page' : undefined}
           onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={23} /><span>Library</span></button>
       </nav>
+
+      <Wrapped
+        open={wrappedOpen}
+        year={wrappedYear}
+        playlists={playlists}
+        playing={playing}
+        onClose={() => setWrappedOpen(false)}
+        onYearChange={setWrappedYear}
+        onPlay={playWrappedTrack}
+        onSoundtrack={handleSoundtrack}
+        onSaveTop={saveWrappedPlaylist}
+        notify={setActionMessage}
+      />
     </div>
   );
 }

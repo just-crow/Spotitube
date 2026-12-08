@@ -402,6 +402,81 @@ small { font-size: 12px; }
 .home-greeting h1 { margin: 0 0 6px; font-size: clamp(28px, 3.4vw, 38px); font-weight: 800; letter-spacing: -.04em; }
 .home-greeting p { margin: 0; color: var(--muted); }
 
+/* Wrapped entry card */
+.wrapped-hero {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  margin: 0 0 26px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  text-align: left;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 160% at 12% 0%, rgba(120, 92, 255, .38), transparent 62%),
+    radial-gradient(100% 140% at 88% 100%, rgba(30, 215, 96, .26), transparent 60%),
+    linear-gradient(150deg, #1b1b2c, #101018 70%);
+  border: 1px solid rgba(255, 255, 255, .12);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, .45);
+  transition: transform .22s cubic-bezier(.22, 1, .36, 1), border-color .22s ease;
+}
+.wrapped-hero:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, .24); }
+.wrapped-hero:active { transform: scale(.995); }
+
+.wrapped-hero-orb {
+  position: relative;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex: none;
+  background:
+    radial-gradient(circle at 32% 28%, rgba(255, 255, 255, .92), rgba(255, 255, 255, 0) 42%),
+    conic-gradient(from 0deg, #7b5cff, #38e8c2, #1ed760, #ffd166, #ff5c8a, #7b5cff);
+  animation: wrapped-hero-spin 14s linear infinite;
+  box-shadow: 0 0 18px rgba(123, 92, 255, .45);
+}
+.wrapped-hero-orb::after {
+  content: '';
+  position: absolute;
+  inset: 24%;
+  border-radius: 50%;
+  background: #0a0a12;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .14);
+}
+.wrapped-hero-orb i { display: none; }
+@keyframes wrapped-hero-spin { to { transform: rotate(360deg); } }
+
+.wrapped-hero-copy { display: grid; gap: 3px; min-width: 0; }
+.wrapped-hero-copy small { font-size: 10.5px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: rgba(255, 255, 255, .55); }
+.wrapped-hero-copy strong { font-size: 18px; font-weight: 800; letter-spacing: -.02em; }
+.wrapped-hero-copy span { font-size: 12.5px; color: rgba(255, 255, 255, .62); }
+
+.wrapped-hero-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: #fff;
+  color: #000;
+  font-size: 12.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+@media (max-width: 899px) {
+  .wrapped-hero { grid-template-columns: auto minmax(0, 1fr); padding: 14px 16px; gap: 12px; margin-bottom: 20px; }
+  .wrapped-hero-orb { width: 54px; height: 54px; }
+  .wrapped-hero-copy strong { font-size: 16px; }
+  .wrapped-hero-copy span { display: none; }
+  .wrapped-hero-cta { grid-column: 2; justify-self: start; height: 34px; }
+}
+
 .resume-card {
   display: flex;
   align-items: center;
@@ -1036,7 +1111,7 @@ small { font-size: 12px; }
 
 .action-toast {
   position: fixed;
-  z-index: 300;
+  z-index: 420;
   left: 50%;
   bottom: calc(var(--player-h) + 18px);
   transform: translateX(-50%);
