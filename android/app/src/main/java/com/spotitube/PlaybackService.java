@@ -15,8 +15,10 @@ public final class PlaybackService extends MediaSessionService {
     private static volatile boolean playbackBuffering;
     static boolean isPlaybackBuffering() { return playbackBuffering; }
     private android.media.audiofx.LoudnessEnhancer enhancer;
+    private android.media.audiofx.Equalizer equalizer;
     private int boost;
     private int audioSession;
+    private static final int[] eqMillibels = new int[3];
 
     /** Routes PCM through the AutoLeveler (about -17 dBFS, fast-down/slow-up). */
     private static final class NormalizingRenderersFactory extends androidx.media3.exoplayer.DefaultRenderersFactory {
@@ -84,6 +86,9 @@ public final class PlaybackService extends MediaSessionService {
             }
 
             @Override public void onPlayerError(androidx.media3.common.PlaybackException failure) {
+                // A rejected stream address (403/429) will reject again: MainActivity
+                // re-resolves a fresh one instead. Only transient IO errors retry here.
+                if (failure.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return;
                 if (attempts >= 3 || failure.errorCode < 2000 || failure.errorCode >= 3000) return;
                 long delay = new long[] { 1000, 3000, 8000 }[attempts++];
                 handler.postDelayed(() -> {
@@ -101,7 +106,9 @@ public final class PlaybackService extends MediaSessionService {
             @Override public void onAudioSessionIdChanged(int id) {
                 audioSession = id;
                 releaseEnhancer();
+                releaseEqualizer();
                 applyBoost();
+                applyEqualizer();
             }
         });
         session = new MediaSession.Builder(this, player).build();
@@ -119,6 +126,41 @@ public final class PlaybackService extends MediaSessionService {
 
     static void setNormalize(boolean enabled) {
         AutoLeveler.enabled = enabled;
+    }
+
+    /** Bass/mid/treble gains in millibels, mapped across the device EQ bands. */
+    static void setEqualizer(int bassMb, int midMb, int trebleMb) {
+        eqMillibels[0] = bassMb;
+        eqMillibels[1] = midMb;
+        eqMillibels[2] = trebleMb;
+        if (active != null) active.applyEqualizer();
+    }
+
+    private void applyEqualizer() {
+        if (audioSession <= 0) return;
+        boolean flat = eqMillibels[0] == 0 && eqMillibels[1] == 0 && eqMillibels[2] == 0;
+        if (flat) { releaseEqualizer(); return; }
+        try {
+            if (equalizer == null) equalizer = new android.media.audiofx.Equalizer(0, audioSession);
+            int bands = equalizer.getNumberOfBands();
+            int lo = equalizer.getBandLevelRange()[0];
+            int hi = equalizer.getBandLevelRange()[1];
+            for (int band = 0; band < bands; band++) {
+                double t = bands <= 1 ? 0.5 : (double) band / (bands - 1);
+                double level = t < 0.5
+                    ? eqMillibels[0] + (eqMillibels[1] - eqMillibels[0]) * t * 2
+                    : eqMillibels[1] + (eqMillibels[2] - eqMillibels[1]) * (t - 0.5) * 2;
+                int mb = (int) Math.max(lo, Math.min(hi, Math.round(level)));
+                equalizer.setBandLevel((short) band, (short) mb);
+            }
+            equalizer.setEnabled(true);
+        } catch (RuntimeException unavailable) {
+            releaseEqualizer();
+        }
+    }
+
+    private void releaseEqualizer() {
+        if (equalizer != null) { equalizer.release(); equalizer = null; }
     }
 
     private void applyBoost() {
@@ -147,6 +189,7 @@ public final class PlaybackService extends MediaSessionService {
         playbackBuffering = false;
         active = null;
         releaseEnhancer();
+        releaseEqualizer();
         session.getPlayer().release();
         session.release();
         super.onDestroy();

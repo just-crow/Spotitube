@@ -26,6 +26,7 @@ type AndroidBridge = {
   downloadQueue(): string;
   artist(url: string, request: number): void;
   setNormalize(enabled: boolean): void;
+  setEqualizer?(bassMb: number, midMb: number, trebleMb: number): void;
   appVersion(): string;
   checkUpdates(): void;
   editQueue(key: string, direction: number): void;
@@ -293,6 +294,39 @@ export function nativeSetRepeat(mode: number): void {
 export function nativeSetNormalize(enabled: boolean): void {
   if (androidBridge) return androidBridge.setNormalize(enabled);
   iosBridge?.postMessage({ method: 'setNormalize', args: { enabled } });
+}
+
+/** Equalizer gains in decibels; each bridge converts (desktop dB, Android millibels). */
+export function nativeSetEqualizer(bassDb: number, midDb: number, trebleDb: number): void {
+  const bridge = androidBridge as (typeof androidBridge & {
+    setEqualizer?: (bass: number, mid: number, treble: number) => void;
+  }) | undefined;
+  if (bridge) {
+    // The desktop bridge speaks dB; the Android bridge (real device bridge)
+    // speaks millibels. DesktopAPI-backed bridges are identified by isDesktop.
+    if (isDesktop) bridge.setEqualizer?.(bassDb, midDb, trebleDb);
+    else bridge.setEqualizer?.(Math.round(bassDb * 100), Math.round(midDb * 100), Math.round(trebleDb * 100));
+    return;
+  }
+  iosBridge?.postMessage({ method: 'setEqualizer', args: { bass: bassDb, mid: midDb, treble: trebleDb } });
+}
+
+/** Crossfade length in seconds (desktop bridge only today; other bridges ignore it). */
+export function nativeSetCrossfade(seconds: number): void {
+  const bridge = androidBridge as (typeof androidBridge & { setCrossfade?: (seconds: number) => void }) | undefined;
+  bridge?.setCrossfade?.(seconds);
+}
+
+/** Promise form of nativeArtist for background fetches (negative import-style request ids). */
+export async function fetchArtist(channelUrl: string): Promise<ArtistInfo | null> {
+  try {
+    if (desktopAPI) return (await desktopAPI.invoke('artist', { url: channelUrl })) ?? null;
+    if (!isNative) return null;
+    const { artist } = await importReply<ArtistEvent>('spotitube-artist', (request) => nativeArtist(channelUrl, request));
+    return artist ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function nativeDownload(video: Video): void {

@@ -40,11 +40,13 @@ public final class MainActivity extends Activity {
     private volatile boolean absoluteAnchored = false;
     private volatile boolean prepared = false;
     private boolean wantsPlayback;
+    private float desiredRate = 1f;
     private volatile boolean notificationRequested;
     private volatile long startPositionMs = 0;
     private int anchoredSize = 0;
     private int resolveGeneration = 0;
     private final java.util.Set<String> retryIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private boolean retryInFlight;
     private final ExecutorService queuePool = Executors.newFixedThreadPool(6);
     private int repeatModeValue = 0; // 0 off, 1 all, 2 one
 
@@ -223,13 +225,24 @@ public final class MainActivity extends Activity {
             if (isDestroyed()) return;
             try {
                 controller = connection.get();
+                controller.setPlaybackSpeed(desiredRate);
                 controller.addListener(new Player.Listener() {
                     @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
                         positionVersion++;
                     }
                     @Override public void onPlayerError(androidx.media3.common.PlaybackException failure) {
-                        error = "Playback failed. " + failure.getErrorCodeName();
-                        resolving = false;
+                        android.util.Log.w("SpotPlayer", "Playback error " + failure.getErrorCodeName(), failure);
+                        // IO errors (incl. ERROR_CODE_IO_BAD_HTTP_STATUS, where the
+                        // resolved googlevideo address itself was rejected with
+                        // 403/429) need a fresh address, not a prepare() retry of
+                        // the same one: re-resolve once via retryCurrent().
+                        if (failure.errorCode >= 2000 && failure.errorCode < 3000) {
+                            if (!retryInFlight) retryCurrent();
+                            resolving = true;
+                        } else {
+                            error = "Playback failed. " + failure.getErrorCodeName();
+                            resolving = false;
+                        }
                     }
                     @Override public void onPlaybackStateChanged(int state) {
                         if (state == Player.STATE_READY) error = "";
@@ -441,13 +454,16 @@ public final class MainActivity extends Activity {
         final String artist;
         final int gen = resolveGeneration;
         synchronized (queueLock) {
-            if (currentQueueIndex < 0 || currentQueueIndex >= queueMeta.size()) { error = "Playback failed."; return; }
+            if (currentQueueIndex < 0 || currentQueueIndex >= queueMeta.size()) { error = "Playback failed. Tap Retry or Next song."; resolving = false; return; }
             QueueItem item = queueMeta.get(currentQueueIndex);
             if (!retryIds.add(item.id + "@" + currentQueueIndex)) {
-                error = "Playback failed. Stream rejected.";
+                error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
                 resolving = false;
+                retryInFlight = false;
                 return;
             }
+            retryInFlight = true;
+            resolving = true;
             index = currentQueueIndex;
             id = item.id;
             key = item.key;
@@ -467,6 +483,7 @@ public final class MainActivity extends Activity {
             }
             MediaItem fresh = media;
             runOnUiThread(() -> {
+                retryInFlight = false;
                 if (controller == null || gen != resolveGeneration) return;
                 synchronized (queueLock) {
                     if (currentQueueIndex != index) return;
@@ -474,7 +491,7 @@ public final class MainActivity extends Activity {
                 int window;
                 synchronized (queueLock) { window = absoluteAnchored ? index : index - startBase; }
                 if (fresh == null) {
-                    error = "Playback failed. Stream rejected.";
+                    error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
                     resolving = false;
                     return;
                 }
@@ -486,9 +503,10 @@ public final class MainActivity extends Activity {
                         controller.setPlayWhenReady(wantsPlayback);
                         error = "";
                     }
+                    resolving = false;
                 } catch (Exception failure) {
                     android.util.Log.w("SpotQueue", "Retry swap failed", failure);
-                    error = "Playback failed. Stream rejected.";
+                    error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
                     resolving = false;
                 }
             });
@@ -588,6 +606,14 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface public void setNormalize(boolean enabled) {
             PlaybackService.setNormalize(enabled);
+        }
+
+        /** Bass/mid/treble gains in millibels (-1200..1200). */
+        @JavascriptInterface public void setEqualizer(float bassMb, float midMb, float trebleMb) {
+            PlaybackService.setEqualizer(
+                Math.round(Math.max(-1200, Math.min(1200, bassMb))),
+                Math.round(Math.max(-1200, Math.min(1200, midMb))),
+                Math.round(Math.max(-1200, Math.min(1200, trebleMb))));
         }
 
         @JavascriptInterface public void artist(String url, int request) {
@@ -729,10 +755,16 @@ public final class MainActivity extends Activity {
                     case "retry":
                         wantsPlayback = true;
                         error = "";
-                        controller.prepare();
-                        controller.play();
+                        // Re-resolve with a fresh address: prepare() alone would
+                        // replay the same rejected URL (e.g. HTTP 403/429).
+                        retryIds.clear();
+                        if (!retryInFlight) retryCurrent();
                         break;
                     case "seek": controller.seekTo((long)(value * 1000)); break;
+                    case "rate":
+                        desiredRate = (float)(value >= 0.25 && value <= 4 ? value : 1);
+                        controller.setPlaybackSpeed(desiredRate);
+                        break;
                     case "next":
                         if (controller.hasNextMediaItem()) controller.seekToNextMediaItem();
                         break;

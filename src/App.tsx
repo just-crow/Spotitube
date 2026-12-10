@@ -3,7 +3,8 @@ import { LyricsStorageSettings } from './components/LyricsStorageSettings';
 import { hasLyricsTimingStorage } from './lib/android-lyrics';
 import { nativeAppVersion } from './lib/platform';
 import { nativeCheckUpdates } from './lib/platform';
-import { isDesktop } from './lib/platform';
+import { isAndroidNative, isDesktop } from './lib/platform';
+import { fetchArtist, nativeSetCrossfade, nativeSetEqualizer } from './lib/platform';
 import { DesktopUpdates } from './components/DesktopUpdates';
 import { canImportSpotify, searchImportTrack, spotifyPlaylistHtml } from './lib/platform';
 import { matchSpotifyPlaylist, readSpotifyPlaylist, spotifyPlaylistId } from './lib/spotify';
@@ -35,7 +36,9 @@ import {
 } from './lib/platform';
 import type { ArtistEvent, ArtistInfo, DownloadEvent, OfflineItem, RadioEvent, SearchEvent } from './lib/platform';
 import type { Session } from '@supabase/supabase-js';
-import { currentSession, pullState, pushState, signIn, signOut, signUp, rememberStamp, localStamp, supabase, type ResumePosition } from './lib/supabase';
+import { currentSession, pullState, pushState, sendPasswordReset, signIn, signOut, signUp, updatePassword, rememberStamp, supabase, type ResumePosition } from './lib/supabase';
+import { buildDailyMix, channelKeyOf, decodeSharePlaylist, encodeSharePlaylist, isSkip, SKIP_EXCLUDE_THRESHOLD, tasteWeight, toggleFollowedArtist, trackShareUrl, weightedShuffle, type FollowedArtist } from './lib/discovery';
+import { mergeSyncState } from './lib/sync-merge';
 import { useLyrics } from './hooks/useLyrics';
 import { TrackRow } from './components/TrackRow';
 import { LyricsPane } from './components/LyricsPane';
@@ -112,6 +115,14 @@ export default function App() {
   const [libraryView, setLibraryView] = useState<'grid' | 'list'>('grid');
   const [playlistDialog, setPlaylistDialog] = useState<{ id?: string; name: string } | null>(null);
   const [playlistToDelete, setPlaylistToDelete] = useState<Playlist | null>(null);
+  const [skips, setSkips] = useState<Record<string, number>>(() => read('spotitube-skips', {}));
+  useEffect(() => { write('spotitube-skips', skips); }, [skips]);
+  const skipsRef = useRef(skips);
+  skipsRef.current = skips;
+  const [autoplay, setAutoplay] = useState(() => read('spotitube-autoplay', true));
+  useEffect(() => { write('spotitube-autoplay', autoplay); }, [autoplay]);
+  const autoplayRef = useRef(autoplay);
+  autoplayRef.current = autoplay;
   const [musicSearch, setMusicSearch] = useState(() => read('spotitube-music-search', true));
   const [musicRadio, setMusicRadio] = useState(() => read('spotitube-music-radio', true));
   const [blockedVideos, setBlockedVideos] = useState<Record<string,string>>(() => read('spotitube-blocked-videos', {}));
@@ -127,6 +138,10 @@ export default function App() {
   function allowedRecommendation(item: Video) {
     const options = recommendations.current;
     return !options.blockedVideos[item.id] && !options.blockedChannels[channelKey(item)];
+  }
+  // Radio (not explicit search) also drops songs the listener keeps skipping.
+  function allowedRadio(item: Video) {
+    return allowedRecommendation(item) && (skipsRef.current[item.id] ?? 0) < SKIP_EXCLUDE_THRESHOLD;
   }
 
   useEffect(() => {
@@ -207,10 +222,16 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const listenSample = useRef({ key: '', time: 0, at: 0, total: 0, counted: false, playing: false });
+  const listenSample = useRef({ key: '', videoId: '', time: 0, at: 0, total: 0, counted: false, playing: false, duration: 0 });
   useEffect(() => {
     if (!current) return;
     const previous = listenSample.current;
+    // Leaving a track before it counts as a play is a skip signal for taste.
+    if (previous.key && previous.key !== current.key && previous.videoId
+      && isSkip(previous.total, previous.duration)) {
+      const skippedId = previous.videoId;
+      setSkips((items) => ({ ...items, [skippedId]: Math.min(99, (items[skippedId] ?? 0) + 1) }));
+    }
     const at = performance.now();
     const elapsed = (at - previous.at) / 1000;
     const delta = time - previous.time;
@@ -219,7 +240,7 @@ export default function App() {
     const added = same && playing && previous.playing && delta > 0 && delta <= elapsed + 0.15 ? delta : 0;
     const total = (same ? previous.total : 0) + added;
     const counted = same && previous.counted;
-    listenSample.current = { key: current.key, time, at, total, counted, playing };
+    listenSample.current = { key: current.key, videoId: current.video.id, time, at, total, counted, playing, duration };
     if (added > 0) trackListening(current.video, added);
     if (!counted && duration > 0 && total >= Math.min(30, duration / 2)) {
       listenSample.current.counted = true;
@@ -249,6 +270,10 @@ export default function App() {
     if (Date.now() - item.at >= 30 * 86400_000) continue;
     topTracks.set(item.video.id, { video: item.video, count: (topTracks.get(item.video.id)?.count ?? 0) + 1 });
   }
+  const playCounts = new Map<string, number>([...topTracks].map(([id, value]) => [id, value.count]));
+  const tasteSignals = { likes, playCounts, skips };
+  const dailyMix = buildDailyMix(videos, tasteSignals, { allowed: allowedRecommendation });
+  function tasteWeightOf(item: Video) { return tasteWeight(item, tasteSignals); }
   const [volume, setVolume] = useState(isNative ? 100 : 80);
   const lastVolume = useRef(volume);
   useEffect(() => { if (volume > 0) lastVolume.current = volume; }, [volume]);
@@ -296,6 +321,43 @@ export default function App() {
   useEffect(() => {
     if (isNative) nativeSetNormalize(read<string>('spotitube-normalize', '1') !== '0');
   }, []);
+
+  /* ---------- sleep timer, speed, equalizer, crossfade ---------- */
+
+  const [sleepEndAt, setSleepEndAt] = useState<number | null>(null);
+  const [sleepMinutes, setSleepMinutes] = useState(0);
+  useEffect(() => {
+    if (!sleepEndAt) return;
+    const timer = setInterval(() => {
+      if (Date.now() >= sleepEndAt) {
+        setSleepEndAt(null);
+        setSleepMinutes(0);
+        player.current?.pauseVideo?.();
+        setActionMessage('Sleep timer finished');
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [sleepEndAt]);
+
+  const [speed, setSpeed] = useState<number>(() => read<number>('spotitube-speed', 1));
+  useEffect(() => { write('spotitube-speed', speed); }, [speed]);
+  useEffect(() => {
+    if (isNative) nativeControl('rate', speed);
+    else if (audioMode) { if (audio.current) audio.current.playbackRate = speed; }
+    else player.current?.setPlaybackRate?.(speed);
+  }, [speed, current?.key, audioMode]);
+
+  const [eq, setEq] = useState(() => read('spotitube-eq', { bass: 0, mid: 0, treble: 0 }));
+  useEffect(() => {
+    write('spotitube-eq', eq);
+    nativeSetEqualizer(eq.bass, eq.mid, eq.treble);
+  }, [eq]);
+
+  const [crossfade, setCrossfade] = useState<number>(() => read<number>('spotitube-crossfade', 0));
+  useEffect(() => {
+    write('spotitube-crossfade', crossfade);
+    nativeSetCrossfade(crossfade);
+  }, [crossfade]);
 
   /* ---------- offline downloads ---------- */
 
@@ -366,6 +428,9 @@ export default function App() {
   /* ---------- local playlists ---------- */
 
   const [playlists, setPlaylists] = useState<Playlist[]>(loadPlaylists);
+  // Latest-library snapshot for async sync merges (state closures go stale over the await).
+  const libraryRef = useRef({ likes, history, recent: recentVideos, playlists });
+  libraryRef.current = { likes, history, recent: recentVideos, playlists };
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   useEffect(() => setEditingTracks(false), [page, selectedListId]);
   const [name, setName] = useState('');
@@ -380,6 +445,20 @@ export default function App() {
   const [destinationName, setDestinationName] = useState('');
   useEffect(() => {
     write(KEYS.playlists, playlists);
+  }, [playlists]);
+
+  // Stamp edited playlists so sync merging can tell which side renamed/edited last.
+  const playlistSignatures = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    const previous = playlistSignatures.current;
+    const current = new Map(playlists.map((item) => [item.id, item.name + '|' + item.ids.join(',')]));
+    const changedIds = new Set(playlists
+      .filter((item) => previous.get(item.id) !== undefined && previous.get(item.id) !== current.get(item.id))
+      .map((item) => item.id));
+    playlistSignatures.current = current;
+    if (!changedIds.size) return;
+    const now = Date.now();
+    setPlaylists((items) => items.map((item) => changedIds.has(item.id) ? { ...item, updatedAt: now } : item));
   }, [playlists]);
 
   const selectedList = playlists.find((playlist) => playlist.id === selectedListId);
@@ -482,6 +561,7 @@ export default function App() {
   const radioRequest = useRef(0);
   const radioSeeds = useRef<Set<string>>(new Set());
   const pendingAdvance = useRef(false);
+  const nativeEndedRef = useRef(false);
 
   useEffect(
     () =>
@@ -489,7 +569,7 @@ export default function App() {
         if (request !== radioRequest.current) return;
         setRadioLoading(false);
         if (roomActiveRef.current) return;
-        const incoming = Array.isArray(found) ? found.filter((item) => item && item.id && allowedRecommendation(item)) : [];
+        const incoming = Array.isArray(found) ? found.filter((item) => item && item.id && allowedRadio(item)) : [];
         if (!incoming.length) {
           pendingAdvance.current = false;
           setActionMessage('No more matching songs found. Radio settings are available in Settings.');
@@ -567,6 +647,7 @@ export default function App() {
   const currentRef = useRef(current);
   // Listen Together bridges for code that runs before the room hook exists.
   const roomActiveRef = useRef(false);
+  const roomHoldRef = useRef(false);
   const roomBypassRef = useRef(false);
   const roomAddRef = useRef<(videos: Video[], options?: AddSongsOptions) => boolean>(() => false);
 
@@ -578,6 +659,8 @@ export default function App() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncStatus, setSyncStatus] = useState('');
   const [syncMessage, setSyncMessage] = useState('');
+  const [recovery, setRecovery] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
   const [resume, setResume] = useState<ResumePosition | null>(null);
   const timeRef = useRef(0);
   const playingRef = useRef(false);
@@ -598,8 +681,10 @@ export default function App() {
   useEffect(() => {
     let active = true;
     currentSession().then((session) => active && setSyncSession(session));
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (active) setSyncSession(session);
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      setSyncSession(session);
+      if (event === 'PASSWORD_RECOVERY') setRecovery(true);
     });
     return () => {
       active = false;
@@ -619,28 +704,29 @@ export default function App() {
         setSyncStatus('Syncing…');
         const remote = await pullState(syncSession.user.id);
         if (cancelled) return;
-        const localStampAt = localStamp() ? new Date(localStamp()).getTime() : 0;
-        if (remote && new Date(remote.updatedAt).getTime() > localStampAt) {
-          // Remote wins: restore whichever library is newer.
-          like(remote.likes);
-          remember(remote.history);
-          setRecentVideos(remote.recent);
-          setPlaylists(remote.playlists);
-          rememberStamp(remote.updatedAt);
+        if (remote) {
+          // Merge instead of overwriting: edits made on another device while
+          // this one was offline survive (rules in sync-merge.ts).
+          const merged = mergeSyncState(
+            { ...libraryRef.current, resume: resumeRef.current },
+            remote,
+          );
+          like(merged.likes);
+          remember(merged.history);
+          setRecentVideos(merged.recent);
+          setPlaylists(merged.playlists);
+          const stamp = await pushState(syncSession.user.id, merged);
+          if (!cancelled) rememberStamp(stamp);
           setSyncStatus('Synced');
-          if (remote.resume) setResume(remote.resume);
-        } else if (remote || remote === null) {
-          // Local is newer or remote is empty: push, don't lose local work.
+          if (merged.resume) setResume(merged.resume);
+        } else {
+          // Remote is empty: push, don't lose local work.
           const stamp = await pushState(syncSession.user.id, {
-            likes,
-            history,
-            recent: recentVideos,
-            playlists,
+            ...libraryRef.current,
             resume: resumeRef.current,
           });
           if (!cancelled) rememberStamp(stamp);
           setSyncStatus('Synced');
-          if (remote?.resume) setResume(remote.resume);
         }
       } catch {
         if (!cancelled) setSyncStatus('Sync unavailable — library still works offline');
@@ -743,6 +829,13 @@ export default function App() {
     },
     applyQueue: (entries: RoomEntry[]) => {
       const next = entries.map((entry) => ({ key: entry.key, video: entry.video }));
+      // Personal hold: track the room queue in React only. Touching the native
+      // queue here could restart playback (playQueue always plays); resuming
+      // rebuilds/resyncs from the host beat instead.
+      if (roomHoldRef.current) {
+        setQueue(next);
+        return;
+      }
       const prev = queueRef.current;
       if (isNative && currentRef.current) {
         const prevIdx = prev.findIndex((item) => item.key === currentRef.current?.key);
@@ -775,6 +868,7 @@ export default function App() {
     pause: () => player.current?.pauseVideo?.(),
   }, (message) => setActionMessage(message));
   roomActiveRef.current = room.inRoom;
+  roomHoldRef.current = room.personalHold;
   roomAddRef.current = room.addSongs;
 
   const createRoom = (name: string) => {
@@ -816,6 +910,36 @@ export default function App() {
     navigate('Artist');
     const request = ++artistRequest.current;
     nativeArtist(channelUrl, request);
+  }
+
+  const [followedArtists, setFollowedArtists] = useState<FollowedArtist[]>(() => read('spotitube-followed-artists', []));
+  useEffect(() => { write('spotitube-followed-artists', followedArtists); }, [followedArtists]);
+  const [followedUploads, setFollowedUploads] = useState<Video[]>([]);
+  const followFetchKey = useRef('');
+  useEffect(() => {
+    const key = followedArtists.map((item) => item.key).join('|');
+    if (!followedArtists.length) { followFetchKey.current = ''; setFollowedUploads([]); return; }
+    if (!isNative || followFetchKey.current === key) return;
+    followFetchKey.current = key;
+    let active = true;
+    void (async () => {
+      const results = await Promise.all(followedArtists.slice(0, 5).map((item) =>
+        fetchArtist(item.channel_url).then((info) => info?.uploads.slice(0, 4) ?? []).catch(() => [] as Video[])));
+      if (active) setFollowedUploads(results.flat());
+    })();
+    return () => { active = false; };
+  }, [followedArtists]);
+
+  function toggleFollowCurrentArtist() {
+    if (!artistData?.channel_url) return;
+    const channelUrl = artistData.channel_url;
+    setFollowedArtists((items) => toggleFollowedArtist(items, {
+      key: channelKeyOf({ channel_url: channelUrl }),
+      name: artistData.name,
+      channel_url: channelUrl,
+      avatar_url: artistData.avatar_url || undefined,
+      followedAt: Date.now(),
+    }));
   }
   useEffect(() => {
     queueRef.current = queue;
@@ -899,11 +1023,14 @@ export default function App() {
       player.current?.seekTo(0, true);
       player.current?.playVideo();
     } else if (next) start(next);
-    else if (automatic && radioSeed) {
+    else if (automatic && (radioSeed || autoplayRef.current)) {
       const last = queue[queue.length - 1];
-      if (last) {
+      const seed = radioSeed ? last?.video : current.video;
+      if (seed) {
         pendingAdvance.current = true;
-        loadRadio(last.video);
+        if (!radioSeed) setRadioSeed(current.video.id);
+        radioSeeds.current.clear();
+        loadRadio(seed);
       }
     }
   }
@@ -957,6 +1084,17 @@ export default function App() {
         setBuffered(state.buffered ?? 0);
         setPlayerError(state.error || (state.preparing ? 'Preparing song…' : state.loading
           ? (navigator.onLine ? 'Buffering…' : 'Waiting for internet…') : ''));
+        // Native players end their own queue; autoplay continues with radio.
+        if (state.ended && !nativeEndedRef.current) {
+          nativeEndedRef.current = true;
+          const seedVideo = currentRef.current?.video;
+          if (autoplayRef.current && !roomActiveRef.current && seedVideo) {
+            pendingAdvance.current = true;
+            setRadioSeed(seedVideo.id);
+            radioSeeds.current.clear();
+            loadRadio(seedVideo);
+          }
+        } else if (!state.ended) nativeEndedRef.current = false;
       }, 350);
 
       return () => {
@@ -1083,12 +1221,12 @@ export default function App() {
 
   function playPlaylist(list: Video[], random: boolean) {
     if (room.inRoom) {
-      if (room.isHost) room.replaceQueue(random ? shuffled(list) : list);
+      if (room.isHost) room.replaceQueue(random ? weightedShuffle(list, tasteWeightOf) : list);
       else room.addSongs(list);
       return;
     }
     if (radioSeed) stopRadio();
-    const items = (random ? shuffled(list) : list).map(entry);
+    const items = (random ? weightedShuffle(list, tasteWeightOf) : list).map(entry);
     if (!items.length) return;
     toggleShuffle(random);
     playEntries(items, 0);
@@ -1103,7 +1241,7 @@ export default function App() {
       const index = queue.findIndex((item) => item.key === current?.key);
       const ordered = [
         ...queue.slice(0, Math.max(0, index) + 1),
-        ...shuffled(queue.slice(Math.max(0, index) + 1)),
+        ...weightedShuffle(queue.slice(Math.max(0, index) + 1), (row) => tasteWeightOf(row.video)),
       ];
       setQueue(ordered);
       if (isNative && current) nativePlayQueue(ordered, Math.max(0, index), time * 1000);
@@ -1123,12 +1261,46 @@ export default function App() {
       items.find((row) => row.video.id === item.id) ??
       entry(item);
     const ordered = shuffle
-      ? [selected, ...shuffled(items.filter((row) => row.key !== selected.key))]
+      ? [selected, ...weightedShuffle(items.filter((row) => row.key !== selected.key), (row) => tasteWeightOf(row.video))]
       : items.length
         ? items
         : [selected];
     playEntries(ordered, Math.max(0, ordered.indexOf(selected)));
   }
+
+  async function shareText(title: string, url: string) {
+    if (navigator.share) {
+      try { await navigator.share({ title, url }); return; }
+      catch (shareError) { if ((shareError as Error)?.name === 'AbortError') return; }
+    }
+    try { await navigator.clipboard.writeText(url); setActionMessage('Link copied'); }
+    catch { setActionMessage(url); }
+  }
+  function shareTrack(item: Video) { void shareText(item.title, trackShareUrl(item)); }
+  function sharePlaylist(target: Playlist, tracks: Video[]) {
+    void shareText(target.name, location.href.split(/[?#]/)[0] + '?share=' + encodeSharePlaylist(target.name, tracks));
+  }
+
+  // A shared-playlist link (?share=…) imports once on load, then is stripped.
+  useEffect(() => {
+    const encoded = new URLSearchParams(location.search).get('share');
+    if (!encoded) return;
+    window.history.replaceState({}, '', location.pathname);
+    const payload = decodeSharePlaylist(encoded);
+    if (!payload) return;
+    save((items) => {
+      const known = new Set(items.map((item) => item.id));
+      return [...items, ...payload.videos.filter((item) => !known.has(item.id))];
+    });
+    const sharedIds = payload.videos.map((item) => item.id);
+    setPlaylists((items) => {
+      if (items.some((item) => item.name === payload.name && item.ids.join(',') === sharedIds.join(','))) return items;
+      return [...items, withPlaylistIds({ id: uuid(), name: payload.name, ids: sharedIds }, sharedIds, Date.now())];
+    });
+    setActionMessage('Playlist added from shared link');
+    navigate('Library');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   function favorite(target: Video) {
     save((list) => (list.some((item) => item.id === target.id) ? list : [target, ...list]));
@@ -1487,6 +1659,30 @@ export default function App() {
     if (room.isHost) room.notifyTransport();
   };
 
+  // Browser media overlay for the web build (desktop bridge and Android
+  // MediaSession already register their own handlers).
+  useEffect(() => {
+    if (isDesktop || isNative || !('mediaSession' in navigator)) return;
+    if (video) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: video.title,
+          artist: video.author_name,
+          artwork: video.thumbnail_url ? [{ src: video.thumbnail_url, sizes: '512x512', type: 'image/jpeg' }] : [],
+        });
+      } catch { /* artwork is optional */ }
+    }
+    const actions: MediaSessionAction[] = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
+    navigator.mediaSession.setActionHandler('play', () => player.current?.playVideo?.());
+    navigator.mediaSession.setActionHandler('pause', () => player.current?.pauseVideo?.());
+    navigator.mediaSession.setActionHandler('previoustrack', () => step(-1));
+    navigator.mediaSession.setActionHandler('nexttrack', () => step(1));
+    navigator.mediaSession.setActionHandler('seekto', (event) => seek(event.seekTime || 0));
+    navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+    return () => { for (const action of actions) navigator.mediaSession.setActionHandler(action, null); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [video?.id, current?.key, playing, queue, repeat, isDesktop, isNative]);
+
   const icon = (
     label: string,
     glyph: string,
@@ -1588,6 +1784,7 @@ export default function App() {
         onRadio={() => startRadio(item)}
         onBlock={() => setBlockTarget(item)}
         onArtist={isNative && item.channel_url ? () => goToArtist(item.channel_url) : undefined}
+        onShare={() => shareTrack(item)}
       />
     );
   }
@@ -1630,16 +1827,24 @@ export default function App() {
   const transport = (
     <>
       {room.inRoom && !room.isHost && (
-        <p className="room-following"><Icon name="crown" size={14} /> Following {room.hostName || 'the host'}</p>
+        <p className="room-following"><Icon name="crown" size={14} /> {room.personalHold
+          ? `Paused for you — play to rejoin ${room.hostName || 'the host'}`
+          : `Following ${room.hostName || 'the host'}`}</p>
       )}
       <div className="controls">
         <button type="button" className={'icon-button' + (shuffle ? ' is-active' : '')} aria-label={shuffle ? 'Turn shuffle off' : 'Turn shuffle on'}
           aria-pressed={shuffle} disabled={room.inRoom} onClick={changeShuffle}><Icon name="shuffle" size={18} /></button>
         <button type="button" className="icon-button" aria-label="Previous track" disabled={!video || (room.inRoom && !room.isHost)}
           onClick={() => (time > 3 ? player.current?.seekTo(0, true) : step(-1))}><Icon name="prev" size={20} /></button>
-        <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'}
-          disabled={!video || Boolean(isNative && !nativeReady) || (room.inRoom && !room.isHost)}
-          onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}>
+        <button type="button" className="play" aria-label={room.inRoom && !room.isHost
+          ? (room.personalHold ? 'Play and rejoin the room at the current position' : playing ? 'Pause for you only' : 'Jump to the host position')
+          : playing ? 'Pause' : 'Play'}
+          disabled={!video || Boolean(isNative && !nativeReady)}
+          onClick={() => {
+            if (room.inRoom && !room.isHost) room.togglePersonalPause();
+            else if (playing) player.current?.pauseVideo?.();
+            else player.current?.playVideo?.();
+          }}>
           <Icon name={playing ? 'pause' : 'play'} size={19} />
         </button>
         <button type="button" className="icon-button" aria-label="Next track" disabled={!video || (room.inRoom && !room.isHost)}
@@ -1965,6 +2170,36 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+              )}
+
+              {dailyMix.length >= 3 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>Daily Mix</h2><button type="button" className="text-link" onClick={() => playPlaylist(dailyMix, false)}>Play all</button></div>
+                  <div className="shelf-grid">
+                    {dailyMix.slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, dailyMix)}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {followedUploads.length > 0 && (
+                <section className="shelf">
+                  <div className="shelf-head"><h2>New from artists you follow</h2></div>
+                  <div className="shelf-grid">
+                    {followedUploads.slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, followedUploads)}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
               )}
 
               {!videos.length && !quickTracks.length && (
@@ -2338,6 +2573,8 @@ export default function App() {
                   <button type="button" className="play-fab secondary-fab" aria-label="Shuffle playlist" onClick={() => playPlaylist(playlistQueue, true)}><Icon name="shuffle" size={20} /></button>
                   {isNative && <button type="button" className="icon-button" aria-label="Download playlist" title="Download playlist"
                     onClick={() => { listTracks.forEach(nativeDownload); setActionMessage('Playlist added to downloads'); }}><Icon name="download" size={20} /></button>}
+                  <button type="button" className="icon-button" aria-label="Share playlist" title="Share playlist"
+                    onClick={() => sharePlaylist(selectedList, listTracks)}><Icon name="share" size={20} /></button>
                   <details className="more-menu" onClick={(event) => {
                     if ((event.target as HTMLElement).closest('button')) event.currentTarget.open = false;
                   }}>
@@ -2723,7 +2960,44 @@ export default function App() {
                     onChange={(event) => applyVolume(+event.target.value)} /></label>
                 {isNative && <div className="setting-row"><span>Mute<small>Keep the current volume for later.</small></span>
                   <button type="button" className="secondary" aria-pressed={volume === 0} onClick={toggleMute}>{volume === 0 ? 'Unmute' : 'Mute'}</button></div>}
+                <label className="setting-row"><span>Autoplay similar songs<small>Keep related music playing when the queue ends.</small></span>
+                  <input type="checkbox" checked={autoplay} onChange={(event) => setAutoplay(event.target.checked)} /></label>
+                <label className="setting-row"><span>Sleep timer{sleepEndAt ? <small>Pauses at {new Date(sleepEndAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</small> : <small>Pause playback after a while.</small>}</span>
+                  <select aria-label="Sleep timer" value={sleepMinutes} onChange={(event) => {
+                    const minutes = +event.target.value;
+                    setSleepMinutes(minutes);
+                    setSleepEndAt(minutes > 0 ? Date.now() + minutes * 60000 : null);
+                    if (minutes > 0) setActionMessage(`Sleep timer set for ${minutes} minutes`);
+                  }}>
+                    <option value={0}>Off</option><option value={15}>15 minutes</option><option value={30}>30 minutes</option>
+                    <option value={45}>45 minutes</option><option value={60}>1 hour</option><option value={90}>90 minutes</option>
+                  </select></label>
+                <label className="setting-row"><span>Playback speed</span>
+                  <select aria-label="Playback speed" value={speed} onChange={(event) => setSpeed(+event.target.value)}>
+                    {[0.75, 1, 1.25, 1.5, 2].map((value) => <option key={value} value={value}>{value}×</option>)}
+                  </select></label>
               </section>
+
+              {(isDesktop || isAndroidNative) && (
+                <section className="settings-card">
+                  <h2>Equalizer</h2>
+                  {([['bass', 'Bass'], ['mid', 'Mid'], ['treble', 'Treble']] as const).map(([key, label]) => (
+                    <label className="setting-row" key={key}><span>{label}<small>{eq[key] > 0 ? '+' : ''}{eq[key]} dB</small></span>
+                      <input type="range" min="-12" max="12" step="1" value={eq[key]} aria-label={label}
+                        onChange={(event) => setEq((items) => ({ ...items, [key]: +event.target.value }))} /></label>
+                  ))}
+                  {(eq.bass !== 0 || eq.mid !== 0 || eq.treble !== 0) && (
+                    <button type="button" className="secondary" onClick={() => setEq({ bass: 0, mid: 0, treble: 0 })}>Reset equalizer</button>
+                  )}
+                  {isDesktop && (
+                    <label className="setting-row"><span>Crossfade<small>Fade between songs instead of a hard cut.</small></span>
+                      <select aria-label="Crossfade" value={crossfade} onChange={(event) => setCrossfade(+event.target.value)}>
+                        <option value={0}>Off</option><option value={3}>3 seconds</option>
+                        <option value={6}>6 seconds</option><option value={12}>12 seconds</option>
+                      </select></label>
+                  )}
+                </section>
+              )}
 
               <section className="settings-card">
                 <h2>Music and recommendations</h2>
@@ -2779,7 +3053,27 @@ export default function App() {
               <div className="page-head"><h1>Account &amp; sync</h1></div>
               <section className="settings-card">
                 <p className="sync-copy">One account for your likes, history, recent videos and playlists — everywhere you use Spotitube.</p>
-                {syncSession ? (
+                {recovery ? (
+                  <form className="sync-form" onSubmit={async (event) => {
+                    event.preventDefault();
+                    setSyncBusy(true);
+                    const failure = await updatePassword(newPassword);
+                    setSyncBusy(false);
+                    if (failure) { setSyncMessage(failure); return; }
+                    setRecovery(false);
+                    setNewPassword('');
+                    setSyncMessage('Password updated.');
+                  }}>
+                    <label className="field-label">New password
+                      <input type="password" aria-label="New password" placeholder="6+ characters" autoComplete="new-password"
+                        value={newPassword} onChange={(event) => setNewPassword(event.target.value)} required minLength={6} />
+                    </label>
+                    {syncMessage && <p role="alert" className="sync-message">{syncMessage}</p>}
+                    <div className="sync-actions">
+                      <button className="primary" type="submit" disabled={syncBusy}>{syncBusy ? 'Working…' : 'Set new password'}</button>
+                    </div>
+                  </form>
+                ) : syncSession ? (
                   <>
                     <div className="sync-user-card">
                       <span className="setting-avatar">{syncSession.user.email?.slice(0, 1).toUpperCase()}</span>
@@ -2808,6 +3102,12 @@ export default function App() {
                     <div className="sync-actions">
                       <button className="primary" type="submit" disabled={syncBusy}>{syncBusy ? 'Working…' : 'Sign in'}</button>
                       <button className="secondary" type="button" disabled={syncBusy} onClick={() => submitSync('signup')}>Create account</button>
+                      <button className="secondary" type="button" disabled={syncBusy || !syncEmail.trim()} onClick={async () => {
+                        setSyncBusy(true);
+                        const failure = await sendPasswordReset(syncEmail);
+                        setSyncBusy(false);
+                        setSyncMessage(failure ?? 'Password reset email sent. Check your inbox.');
+                      }}>Forgot password?</button>
                     </div>
                   </form>
                 )}
@@ -2833,6 +3133,13 @@ export default function App() {
                     artistData.playlists.length ? `${artistData.playlists.length} playlists` : null,
                   ].filter(Boolean).join(' · ') || 'YouTube channel' : 'Loading channel…')}</p>
                 </div>
+                {artistData?.channel_url && (
+                  <button type="button"
+                    className={followedArtists.some((item) => item.key === channelKeyOf({ channel_url: artistData.channel_url })) ? 'secondary' : 'primary'}
+                    onClick={toggleFollowCurrentArtist}>
+                    {followedArtists.some((item) => item.key === channelKeyOf({ channel_url: artistData.channel_url })) ? 'Following' : 'Follow'}
+                  </button>
+                )}
               </header>
               {artistData && artistData.uploads.length > 0 && (
                 <section className="shelf">
@@ -2962,6 +3269,9 @@ export default function App() {
                 </button>
                 <button type="button" className="icon-button" aria-label="Start radio" onClick={() => startRadio(video)}>
                   <Icon name="radio" size={22} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Share song" onClick={() => shareTrack(video)}>
+                  <Icon name="share" size={22} />
                 </button>
                 <button type="button" className="icon-button" aria-label="Recommendation preferences" onClick={() => setBlockTarget(video)}>
                   <Icon name="sparkle" size={22} />

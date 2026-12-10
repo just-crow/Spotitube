@@ -13,6 +13,7 @@ import {
   expectedPosition,
   decideCorrection,
   nextHostId,
+  resumePosition,
 } from '../../src/lib/room-logic.ts';
 
 const entry = (key, byId) => ({ key, video: { id: key, title: key, author_name: '', thumbnail_url: '' }, byId, byName: byId, at: 0 });
@@ -113,6 +114,41 @@ test('correction: play-state mismatch outranks drift (host pause/resume)', () =>
     decideCorrection({ ...base, beat: pausedBeat, expected: 10, stateKey: 'b', stateTime: 25, statePlaying: true, loading: true }),
     { kind: 'none' },
   );
+});
+
+test('correction: personal hold suppresses every forced playback change', () => {
+  const queue = [entry('a', 'u1'), entry('b', 'u2')];
+  const base = { queue, suppressUntil: 0, now: 1000, offsetReady: true, loading: false, personalHold: true };
+  const playingBeat = { key: 'b', pos: 10, playing: true, hostNow: 5000 };
+  // Wrong track (host skipped while held): stay paused on the old track.
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: playingBeat, expected: 40, stateKey: 'a', stateTime: 10, statePlaying: false }),
+    { kind: 'none' },
+  );
+  // Play-state mismatch (host playing, guest held-paused): do not restart.
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: playingBeat, expected: 40, stateKey: 'b', stateTime: 10, statePlaying: false }),
+    { kind: 'none' },
+  );
+  // Drift while both paused: do not seek under a held guest.
+  const pausedBeat = { key: 'b', pos: 10, playing: false, hostNow: 5000 };
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: pausedBeat, expected: 10, stateKey: 'b', stateTime: 25, statePlaying: false }),
+    { kind: 'none' },
+  );
+  // Host idle-empty: do not force-pause either (already paused locally).
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: { key: null, pos: 0, playing: false, hostNow: 0 }, expected: 0, stateKey: 'a', stateTime: 0, statePlaying: false }),
+    { kind: 'none' },
+  );
+});
+
+test('resume position clamps the host position inside the track', () => {
+  assert.equal(resumePosition(37.5, 200), 37.5);
+  assert.equal(resumePosition(250, 200), 199); // extrapolation past the end (stale beat)
+  assert.equal(resumePosition(-3, 200), 0);
+  assert.equal(resumePosition(125), 125); // unknown duration: no clamp beyond 0
+  assert.equal(resumePosition(Number.NaN, 200), 0);
 });
 
 test('host succession picks the earliest joiner, not the departed host', () => {

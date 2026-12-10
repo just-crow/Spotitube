@@ -121,7 +121,16 @@ export type CorrectionInput = {
   now: number;
   /** False until the first pong has established a clock offset. */
   offsetReady: boolean;
+  /** Guest paused locally for themselves: no correction may touch playback. */
+  personalHold?: boolean;
 };
+
+/** Position a resuming guest should jump to: the host's, clamped inside the track. */
+export function resumePosition(expected: number, durationSec?: number): number {
+  const pos = Math.max(0, Number.isFinite(expected) ? expected : 0);
+  if (durationSec && durationSec > 1) return Math.min(pos, durationSec - 1);
+  return pos;
+}
 
 export type Correction =
   | { kind: 'none' }
@@ -132,6 +141,10 @@ export type Correction =
 
 export function decideCorrection(args: CorrectionInput): Correction {
   const { beat, expected, stateKey, stateTime, statePlaying, loading, queue, suppressUntil, now, offsetReady } = args;
+  // Personal hold outranks everything: the guest chose to sit this out
+  // locally, so host skips/pauses/drift must not restart their playback.
+  // Beats and queue updates still land; resume resyncs from the latest beat.
+  if (args.personalHold) return { kind: 'none' };
   if (now < suppressUntil) return { kind: 'none' };
 
   if (!beat.key) {

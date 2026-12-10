@@ -62,6 +62,19 @@ export async function signOut(): Promise<void> {
   await supabase.auth.signOut();
 }
 
+/** Sends the recovery email; the link lands back here with a recovery session. */
+export async function sendPasswordReset(email: string): Promise<string | null> {
+  const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+    redirectTo: `${location.origin}${location.pathname}`,
+  });
+  return error ? error.message : null;
+}
+
+export async function updatePassword(newPassword: string): Promise<string | null> {
+  const { error } = await supabase.auth.updateUser({ password: newPassword });
+  return error ? error.message : null;
+}
+
 export async function pullState(userId: string): Promise<SyncSnapshot | null> {
   const { data, error } = await supabase
     .from('spotitube_state')

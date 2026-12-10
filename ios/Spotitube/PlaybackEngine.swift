@@ -199,6 +199,11 @@ final class PlaybackEngine {
                     toleranceBefore: .zero, toleranceAfter: .zero)
         publish()
     }
+    func setRate(_ value: Float) {
+        let clamped: Float = (0.25...4).contains(value) ? value : 1
+        player.defaultRate = clamped
+        if wantsPlayback { player.rate = clamped }
+    }
     func retry() { wantsPlayback = true; load(index, position: finite(player.currentTime().seconds)) }
     func step(_ direction: Int) {
         if direction < 0 && player.currentTime().seconds > 3 { seek(0); return }

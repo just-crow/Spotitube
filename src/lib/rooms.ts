@@ -27,6 +27,8 @@ export type RoomSession = {
   send: (message: RoomMessage) => void;
   track: (member: PresenceMember) => void;
   close: () => void;
+  /** Nudge the underlying socket to reconnect (e.g. after backgrounding). */
+  reconnect?: () => void;
 };
 
 type Callbacks = {
@@ -74,6 +76,10 @@ export function openRoomChannel(code: string, memberId: string, callbacks: Callb
     },
     close() {
       void supabase.removeChannel(channel).catch(() => {});
+    },
+    reconnect() {
+      try { void (supabase.realtime as { reconnect?: () => unknown }).reconnect?.(); }
+      catch { /* the reopen path in useRoom covers a dead socket */ }
     },
   };
 }

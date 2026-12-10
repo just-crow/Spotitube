@@ -19,6 +19,9 @@ export function createDesktopBridge(api: DesktopAPI) {
   let preloadGeneration = 0;
   let context: AudioContext | undefined, gain: GainNode | undefined, compressor: DynamicsCompressorNode | undefined;
   let normalize = false, retrying = false;
+  let eqBass = 0, eqMid = 0, eqTreble = 0, crossfadeSec = 0, rate = 1, fadeInStart = 0;
+  let bassFilter: BiquadFilterNode | undefined, midFilter: BiquadFilterNode | undefined, trebleFilter: BiquadFilterNode | undefined;
+  let chainHead: AudioNode | undefined;
   let nextAudio = new Audio(); nextAudio.preload = 'auto'; nextAudio.crossOrigin = 'anonymous';
   const sources = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
   let connected: MediaElementAudioSourceNode | undefined;
@@ -27,18 +30,50 @@ export function createDesktopBridge(api: DesktopAPI) {
   api.onDownloads(value => { jobs = value; emit('spotitube-downloads', value); });
   void invoke('bootstrap').then(data => { version = data.version; jobs = data.jobs; }).catch(console.error);
 
+  function makeFilter(type: BiquadFilterType, frequency: number, q: number) {
+    if (!context || typeof context.createBiquadFilter !== 'function') return undefined;
+    const filter = context.createBiquadFilter();
+    filter.type = type; filter.frequency.value = frequency; filter.Q.value = q; filter.gain.value = 0;
+    return filter;
+  }
+  function applyEq() {
+    if (!context) return;
+    const now = context.currentTime;
+    bassFilter?.gain.setTargetAtTime(eqBass, now, 0.03);
+    midFilter?.gain.setTargetAtTime(eqMid, now, 0.03);
+    trebleFilter?.gain.setTargetAtTime(eqTreble, now, 0.03);
+  }
+  function fadeFactor() {
+    if (!crossfadeSec || !Number.isFinite(audio.duration) || audio.duration <= 0) return 1;
+    let factor = 1;
+    const until = fadeInStart + crossfadeSec * 1000;
+    if (fadeInStart && Date.now() < until) factor = Math.min(factor, (until - Date.now()) / (crossfadeSec * 1000));
+    const remaining = audio.duration - audio.currentTime;
+    if (audio.duration > crossfadeSec + 1 && remaining < crossfadeSec) {
+      factor = Math.min(factor, Math.max(0, remaining / crossfadeSec));
+    }
+    return Math.max(0, Math.min(1, factor));
+  }
   function applyGain() {
     if (!context) {
       context = new AudioContext(); gain = context.createGain(); compressor = context.createDynamicsCompressor();
+      bassFilter = makeFilter('lowshelf', 200, 0.7);
+      midFilter = makeFilter('peaking', 1000, 0.9);
+      trebleFilter = makeFilter('highshelf', 4000, 0.7);
+      const chain = [bassFilter, midFilter, trebleFilter].filter((node): node is BiquadFilterNode => Boolean(node));
+      chainHead = chain[0] ?? gain;
+      for (let i = 0; i < chain.length; i++) chain[i].connect(i + 1 < chain.length ? chain[i + 1] : gain!);
       gain!.connect(compressor); compressor.connect(context.destination);
+      applyEq();
     }
     let source = sources.get(audio);
     if (!source) { source = context.createMediaElementSource(audio); sources.set(audio, source); }
-    if (connected !== source) { connected?.disconnect?.(); source!.connect(gain!); connected = source; }
-    gain!.gain.setTargetAtTime(volume / 100, context.currentTime, 0.025);
+    if (connected !== source) { connected?.disconnect?.(); source!.connect(chainHead ?? gain!); connected = source; }
+    gain!.gain.setTargetAtTime((volume / 100) * fadeFactor(), context.currentTime, 0.025);
     compressor!.threshold.value = normalize ? -20 : 0; compressor!.ratio.value = normalize ? 4 : 1;
     void context.resume();
   }
+  function applyRate() { audio.playbackRate = rate; nextAudio.playbackRate = rate; }
   function state(): NativeState {
     let buffered = 0;
     for (let n = 0; n < audio.buffered.length; n++) if (audio.buffered.start(n) <= audio.currentTime + 0.2 && audio.buffered.end(n) >= audio.currentTime) buffered = audio.buffered.end(n);
@@ -69,6 +104,8 @@ export function createDesktopBridge(api: DesktopAPI) {
     audio.pause();
     if (readyNext) { [audio, nextAudio] = [nextAudio, audio]; format = preloadedFormat; }
     else { audio.removeAttribute('src'); audio.load(); }
+    fadeInStart = position ? 0 : Date.now();
+    applyRate();
     resetPreload(); positionVersion++; lastAdvanceAt = Date.now(); lastTime = 0;
     try {
       const stream = readyNext ? null : await invoke('resolve', { id: item.id, refresh, purpose: 'playback' });
@@ -103,13 +140,14 @@ export function createDesktopBridge(api: DesktopAPI) {
   element.addEventListener('progress', () => { if (element === audio) preload(); else if (element.buffered.length && element.buffered.end(0) >= 15) element.preload = 'none'; });
   element.addEventListener('ended', () => {
     if (element !== audio) return;
-    if (repeat === 2) { audio.currentTime = 0; positionVersion++; if (desired) void audio.play(); return; }
+    if (repeat === 2) { audio.currentTime = 0; fadeInStart = Date.now(); positionVersion++; if (desired) void audio.play(); return; }
     if (index + 1 < items.length || repeat === 1) { retry = 0; void load(index + 1 < items.length ? index + 1 : 0); }
     else { ended = true; desired = false; }
   });
   }
   bind(audio); bind(nextAudio);
   const watchdog = setInterval(() => {
+    if (crossfadeSec && context) applyGain();
     if (!desired || preparing || retrying || failure || ended) { lastAdvanceAt = Date.now(); return; }
     if (Math.abs(audio.currentTime - lastTime) > .05) { lastTime = audio.currentTime; lastAdvanceAt = Date.now(); if (Date.now() - healthySince > 15000) retry = 0; }
     else if (Date.now() - lastAdvanceAt > 12000) recover(new Error('Audio transfer stalled'));
@@ -129,6 +167,7 @@ export function createDesktopBridge(api: DesktopAPI) {
     } else if (action === 'pause') { desired = false; audio.pause(); buffering = false; clearTimeout(retryTimer); retrying = false; positionVersion++; }
     else if (action === 'seek') { if (Number.isFinite(audio.duration)) audio.currentTime = Math.max(0, Math.min(value, audio.duration)); positionVersion++; }
     else if (action === 'volume') { volume = Math.max(0, Math.min(300, value)); applyGain(); }
+    else if (action === 'rate') { rate = value >= 0.25 && value <= 4 ? value : 1; applyRate(); }
     else if (action === 'retry') { retry = 0; desired = true; void load(index, audio.currentTime, true); }
     else if (action === 'next' || action === 'prev') {
       if (action === 'prev' && audio.currentTime > 3) { audio.currentTime = 0; positionVersion++; return; }
@@ -168,5 +207,11 @@ export function createDesktopBridge(api: DesktopAPI) {
     downloads: () => JSON.stringify(jobs.filter(j => j.status === 'completed').map(j => ({ ...j, size: j.received }))),
     downloadQueue: () => JSON.stringify(jobs),
     setNormalize(enabled: boolean) { normalize = enabled; if (context) applyGain(); },
+    setEqualizer(bass: number, mid: number, treble: number) {
+      const clamp = (value: number) => Math.max(-12, Math.min(12, Number.isFinite(value) ? value : 0));
+      eqBass = clamp(bass); eqMid = clamp(mid); eqTreble = clamp(treble);
+      if (context) applyEq();
+    },
+    setCrossfade(seconds: number) { crossfadeSec = Math.max(0, Math.min(12, Number.isFinite(seconds) ? seconds : 0)); if (context) applyGain(); },
   };
 }

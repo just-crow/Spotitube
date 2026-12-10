@@ -11,7 +11,7 @@ export type Video = {
 export type Entry = { key: string; video: Video; recommended?: boolean };
 
 export type PlaylistEntry = { key: string; videoId: string; addedAt?: number };
-export type Playlist = { id: string; name: string; ids: string[]; entries?: PlaylistEntry[]; source?: string; refreshedAt?: number };
+export type Playlist = { id: string; name: string; ids: string[]; entries?: PlaylistEntry[]; source?: string; refreshedAt?: number; updatedAt?: number };
 
 export type PlaylistRef = { id: string; title: string };
 

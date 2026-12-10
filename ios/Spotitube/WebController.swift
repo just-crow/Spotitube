@@ -198,6 +198,7 @@ final class WebController: UIViewController {
         case "next": playback.step(1)
         case "prev": playback.step(-1)
         case "volume": playback.player.volume = Float(max(0, min(1, value > 1 ? value / 100 : value)))
+        case "rate": playback.setRate(Float(value))
         default: break
         }
     }

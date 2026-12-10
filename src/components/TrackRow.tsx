@@ -29,6 +29,7 @@ type Props = {
   onBlock?: () => void;
   onDownload?: () => void;
   onArtist?: () => void;
+  onShare?: () => void;
 };
 
 type MenuItem = {
@@ -64,6 +65,7 @@ export function TrackRow({
   onBlock,
   onDownload,
   onArtist,
+  onShare,
 }: Props) {
   const menu = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -88,6 +90,7 @@ export function TrackRow({
         disabled: downloadState === 'downloading',
       },
       { label: 'Go to artist', icon: 'user', run: onArtist },
+      { label: 'Share song', icon: 'share', run: onShare },
     ],
     [
       { label: 'Remove from this playlist', icon: 'trash', run: inPlaylist ? onRemove : undefined, danger: true },

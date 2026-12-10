@@ -74,3 +74,19 @@ test('advancing reuses the prepared audio element without another resolution', a
   assert.equal(JSON.parse(bridge.state()).key, 'second');
   bridge.control('pause');
 });
+
+test('playback rate, equalizer and crossfade controls apply without breaking playback', async () => {
+  const bridge = createDesktopBridge(api(async ({ id }) => ({ url: 'https://example.invalid/' + id, format: 'test' })));
+  bridge.playQueue(JSON.stringify([item('first'), item('second', 'bbbbbbbbbbb')]), 0, 0);
+  await tick();
+  const audio = instances.at(-2);
+  bridge.control('rate', 1.5);
+  assert.equal(audio.playbackRate, 1.5);
+  bridge.control('rate', 99); // out of range resets to normal speed
+  assert.equal(audio.playbackRate, 1);
+  bridge.setEqualizer(6, -3, 4); // mock AudioContext has no biquads: must be a safe no-op
+  bridge.setCrossfade(6);
+  bridge.control('next'); await tick();
+  assert.equal(JSON.parse(bridge.state()).key, 'second');
+  bridge.control('pause');
+});
