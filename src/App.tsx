@@ -43,6 +43,9 @@ import { Icon } from './components/Icon';
 import { Cover, LikedCover, PlaylistCover } from './components/Cover';
 import { Modal } from './components/Modal';
 import { Wrapped } from './components/Wrapped';
+import { Together } from './components/Together';
+import { useRoom, type AddSongsOptions } from './hooks/useRoom';
+import type { RoomEntry } from './lib/room-logic';
 import { deriveYear, flushWrapped, trackListening, trackPlay } from './lib/wrapped';
 
 const SYNC_ERRORS: Record<string, string> = {
@@ -186,7 +189,7 @@ export default function App() {
       else if (removeDownload) setRemoveDownload(undefined);
       else if (blockTarget) setBlockTarget(undefined);
       else if (expanded) expand(false);
-      else if (page !== 'Home') navigate(['My playlist', 'Playlist', 'Offline', 'Queue', 'Liked videos'].includes(page) ? 'Library' : page === 'Sync' ? 'Settings' : 'Home');
+      else if (page !== 'Home') navigate(['My playlist', 'Playlist', 'Offline', 'Queue', 'Liked videos', 'Together'].includes(page) ? 'Library' : page === 'Sync' ? 'Settings' : 'Home');
       else return;
       event.preventDefault();
     };
@@ -485,6 +488,7 @@ export default function App() {
       onNativeEvent<RadioEvent>('spotitube-radio', ({ request, videos: found }) => {
         if (request !== radioRequest.current) return;
         setRadioLoading(false);
+        if (roomActiveRef.current) return;
         const incoming = Array.isArray(found) ? found.filter((item) => item && item.id && allowedRecommendation(item)) : [];
         if (!incoming.length) {
           pendingAdvance.current = false;
@@ -503,6 +507,7 @@ export default function App() {
   );
 
   function loadRadio(seed: Video) {
+    if (roomActiveRef.current) return;
     if (radioSeeds.current.has(seed.id)) return;
     radioSeeds.current.add(seed.id);
     const request = ++radioRequest.current;
@@ -511,6 +516,10 @@ export default function App() {
   }
 
   function startRadio(target: Video) {
+    if (roomActiveRef.current) {
+      roomAddRef.current([target], { jumpWhenHost: true });
+      return;
+    }
     radioSeeds.current = new Set();
     pendingAdvance.current = false;
     setRadioSeed(target.id);
@@ -544,6 +553,7 @@ export default function App() {
   }, [queue, current]);
 
   useEffect(() => {
+    if (roomActiveRef.current) return;
     if (isNative && !editableQueue) return;
     const index = queue.findIndex((item) => item.key === current?.key);
     const removed = queue.filter((item, offset) => offset > index && item.recommended && !allowedRecommendation(item.video));
@@ -555,6 +565,10 @@ export default function App() {
 
   const queueRef = useRef(queue);
   const currentRef = useRef(current);
+  // Listen Together bridges for code that runs before the room hook exists.
+  const roomActiveRef = useRef(false);
+  const roomBypassRef = useRef(false);
+  const roomAddRef = useRef<(videos: Video[], options?: AddSongsOptions) => boolean>(() => false);
 
   /* ---------- Supabase sync ---------- */
 
@@ -700,6 +714,85 @@ export default function App() {
     if (mode === 'signup') setSyncMessage('Account created. Signed in and syncing.');
   }
 
+  /* ---------- Listen Together room ---------- */
+
+  const room = useRoom({
+    getQueue: () => queueRef.current,
+    getState: () => {
+      if (isNative) {
+        const state = nativeState();
+        return {
+          key: state?.key || currentRef.current?.key || null,
+          time: state?.time ?? timeRef.current,
+          playing: Boolean(state?.playing),
+          loading: Boolean(state?.loading || state?.preparing),
+          duration: state?.duration,
+        };
+      }
+      return { key: currentRef.current?.key || null, time: timeRef.current, playing: playingRef.current, loading: false, duration };
+    },
+    playQueueAt: (entries: RoomEntry[], index: number, positionSec: number, autoplay: boolean) => {
+      const items = entries.map((entry) => ({ key: entry.key, video: entry.video }));
+      roomBypassRef.current = true;
+      try {
+        playEntries(items, index, positionSec);
+      } finally {
+        roomBypassRef.current = false;
+      }
+      if (!autoplay) window.setTimeout(() => player.current?.pauseVideo?.(), 600);
+    },
+    applyQueue: (entries: RoomEntry[]) => {
+      const next = entries.map((entry) => ({ key: entry.key, video: entry.video }));
+      const prev = queueRef.current;
+      if (isNative && currentRef.current) {
+        const prevIdx = prev.findIndex((item) => item.key === currentRef.current?.key);
+        const nextIdx = next.findIndex((item) => item.key === currentRef.current?.key);
+        if (prevIdx >= 0 && nextIdx >= 0) {
+          const prevKeys = new Set(prev.map((item) => item.key));
+          const nextKeys = new Set(next.map((item) => item.key));
+          const commonPrev = prev.filter((item) => nextKeys.has(item.key)).map((item) => item.key);
+          const commonNext = next.filter((item) => prevKeys.has(item.key)).map((item) => item.key);
+          const sameOrder = commonPrev.length === commonNext.length && commonPrev.every((key, offset) => key === commonNext[offset]);
+          const added = next.filter((item) => !prevKeys.has(item.key));
+          const appended = !added.length || next.slice(next.length - added.length).every((item, offset) => item.key === added[offset].key);
+          if (!sameOrder || !appended) {
+            nativePlayQueue(next, nextIdx, timeRef.current * 1000);
+          } else {
+            prev.slice(prevIdx + 1).forEach((item) => {
+              if (!nextKeys.has(item.key)) nativeEditQueue(item.key, 0);
+            });
+            if (added.length) nativeEnqueue(added);
+          }
+        }
+      }
+      setQueue(next);
+    },
+    seek: (seconds: number) => {
+      setTime(seconds);
+      player.current?.seekTo(seconds);
+    },
+    play: () => player.current?.playVideo?.(),
+    pause: () => player.current?.pauseVideo?.(),
+  }, (message) => setActionMessage(message));
+  roomActiveRef.current = room.inRoom;
+  roomAddRef.current = room.addSongs;
+
+  const createRoom = (name: string) => {
+    stopRadio();
+    room.createRoom(name);
+  };
+  const joinRoom = (code: string, name: string) => {
+    stopRadio();
+    room.joinRoom(code, name);
+  };
+
+  // The host broadcasts an immediate beat on track/play-state changes;
+  // the regular 2s heartbeat covers everything else.
+  useEffect(() => {
+    if (room.isHost) room.notifyTransport();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, current?.key, room.isHost, room.inRoom]);
+
   /* ---------- artist pages ---------- */
 
   const [artistData, setArtistData] = useState<ArtistInfo | null>(null);
@@ -736,6 +829,18 @@ export default function App() {
    */
   function playEntries(items: Entry[], index: number, position = 0, context?: string) {
     if (!items.length) return;
+    if (room.inRoom && !roomBypassRef.current) {
+      const roomKeys = new Set(room.queue.map((entry) => entry.key));
+      if (!items.every((item) => roomKeys.has(item.key))) {
+        const selected = items[Math.max(0, Math.min(items.length - 1, index))];
+        room.addSongs(items.map((item) => item.video), { jumpWhenHost: true, jumpToVideoId: selected.video.id });
+        return;
+      }
+      if (!room.isHost) {
+        setActionMessage(`Following ${room.hostName || 'the host'} — they control playback`);
+        return;
+      }
+    }
     playlistContext.current = context ?? (page === 'My playlist' ? selectedListId ?? undefined : undefined);
     const selected = items[Math.max(0, Math.min(items.length - 1, index))];
     setQueue(items);
@@ -751,6 +856,13 @@ export default function App() {
 
   // Web-only single-item helper (native path goes through playEntries).
   function start(item: Entry) {
+    if (room.inRoom && !roomBypassRef.current) {
+      const roomIndex = room.queue.findIndex((entry) => entry.key === item.key);
+      if (roomIndex < 0) room.addSongs([item.video], { jumpWhenHost: true });
+      else if (room.isHost) playEntries(room.queue.map((entry) => ({ key: entry.key, video: entry.video })), roomIndex);
+      else setActionMessage(`Following ${room.hostName || 'the host'} — they control playback`);
+      return;
+    }
     if (isNative) {
       const index = queueRef.current.findIndex((row) => row.key === item.key);
       if (index >= 0) playEntries(queueRef.current, index);
@@ -767,12 +879,14 @@ export default function App() {
   }
 
   function step(direction: number, automatic = false) {
+    if (room.inRoom && !room.isHost && !automatic) return;
+    const effectiveRepeat = room.inRoom ? 0 : repeat;
     if (isNative) {
       if (!automatic) nativeControl(direction > 0 ? 'next' : 'prev');
       return;
     }
     if (!current) return;
-    if (automatic && repeat === 2) {
+    if (automatic && effectiveRepeat === 2) {
       player.current?.seekTo(0, true);
       player.current?.playVideo();
       return;
@@ -780,7 +894,7 @@ export default function App() {
     const index = queue.findIndex((item) => item.key === current.key);
     const next =
       queue[index + direction] ||
-      (repeat === 1 && queue.length ? queue[(index + direction + queue.length) % queue.length] : undefined);
+      (effectiveRepeat === 1 && queue.length ? queue[(index + direction + queue.length) % queue.length] : undefined);
     if (next?.key === current.key) {
       player.current?.seekTo(0, true);
       player.current?.playVideo();
@@ -795,8 +909,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (isNative) nativeSetRepeat(repeat);
-  }, [repeat]);
+    if (isNative) nativeSetRepeat(room.inRoom ? 0 : repeat);
+  }, [repeat, room.inRoom]);
 
   ended.current = () => step(1, true);
 
@@ -968,6 +1082,11 @@ export default function App() {
   }, [current?.key, audioMode]);
 
   function playPlaylist(list: Video[], random: boolean) {
+    if (room.inRoom) {
+      if (room.isHost) room.replaceQueue(random ? shuffled(list) : list);
+      else room.addSongs(list);
+      return;
+    }
     if (radioSeed) stopRadio();
     const items = (random ? shuffled(list) : list).map(entry);
     if (!items.length) return;
@@ -976,6 +1095,10 @@ export default function App() {
   }
 
   function changeShuffle() {
+    if (room.inRoom) {
+      setActionMessage(room.isHost ? 'Shuffle is off while listening together' : `Following ${room.hostName || 'the host'} — they control playback`);
+      return;
+    }
     if (!shuffle) {
       const index = queue.findIndex((item) => item.key === current?.key);
       const ordered = [
@@ -989,6 +1112,10 @@ export default function App() {
   }
 
   function playVideo(item: Video, list: Video[], position?: number) {
+    if (room.inRoom) {
+      room.addSongs([item], { jumpWhenHost: true, jumpToVideoId: item.id });
+      return;
+    }
     if (radioSeed) stopRadio();
     const items = list.map(entry);
     const selected =
@@ -1354,8 +1481,10 @@ export default function App() {
     setActionMessage(`${name} saved to your library`);
   }
   const seek = (seconds: number) => {
+    if (room.inRoom && !room.isHost) return;
     setTime(seconds);
     player.current?.seekTo(seconds);
+    if (room.isHost) room.notifyTransport();
   };
 
   const icon = (
@@ -1397,6 +1526,10 @@ export default function App() {
   }
 
   function addToQueue(item: Video) {
+    if (room.inRoom) {
+      room.addSongs([item]);
+      return;
+    }
     const row = entry(item);
     setQueue((items) => [...items, row]);
     if (isNative && current) nativeEnqueue([row]);
@@ -1404,6 +1537,10 @@ export default function App() {
   }
 
   function playNext(item: Video) {
+    if (room.inRoom) {
+      room.addSongs([item]);
+      return;
+    }
     const row = entry(item);
     const index = queue.findIndex((entry) => entry.key === current?.key);
     const at = index >= 0 ? index + 1 : queue.length;
@@ -1457,7 +1594,7 @@ export default function App() {
 
   const primaryPages = ['Home', 'Search', 'Library'];
   const isSubpage = !primaryPages.includes(page);
-  const libraryActive = ['Library', 'My playlist', 'Playlist', 'Liked videos', 'Offline', 'Queue', 'Artist', 'Settings', 'Sync'].includes(page);
+  const libraryActive = ['Library', 'My playlist', 'Playlist', 'Liked videos', 'Offline', 'Queue', 'Artist', 'Settings', 'Sync', 'Together'].includes(page);
   const likedTracks = videos.filter((item) => likes.includes(item.id));
   const totalSeconds = (items: Video[]) => items.reduce((sum, item) => sum + (item.duration || 0), 0);
   const hour = new Date().getHours();
@@ -1483,7 +1620,8 @@ export default function App() {
   const searchBusy = webSearchBusy || (isNative && searchStatus === 'Searching YouTube…');
   const hasSearch = searchSubmitted && Boolean(query.trim());
   const goBack = () => {
-    if (page === 'Sync') navigate('Settings');
+    if (page === 'Together') navigate('Home');
+    else if (page === 'Sync') navigate('Settings');
     else if (isSubpage && page !== 'Settings') navigate('Library');
     else navigate('Home');
   };
@@ -1491,28 +1629,31 @@ export default function App() {
 
   const transport = (
     <>
+      {room.inRoom && !room.isHost && (
+        <p className="room-following"><Icon name="crown" size={14} /> Following {room.hostName || 'the host'}</p>
+      )}
       <div className="controls">
         <button type="button" className={'icon-button' + (shuffle ? ' is-active' : '')} aria-label={shuffle ? 'Turn shuffle off' : 'Turn shuffle on'}
-          aria-pressed={shuffle} onClick={changeShuffle}><Icon name="shuffle" size={18} /></button>
-        <button type="button" className="icon-button" aria-label="Previous track" disabled={!video}
+          aria-pressed={shuffle} disabled={room.inRoom} onClick={changeShuffle}><Icon name="shuffle" size={18} /></button>
+        <button type="button" className="icon-button" aria-label="Previous track" disabled={!video || (room.inRoom && !room.isHost)}
           onClick={() => (time > 3 ? player.current?.seekTo(0, true) : step(-1))}><Icon name="prev" size={20} /></button>
         <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'}
-          disabled={!video || Boolean(isNative && !nativeReady)}
+          disabled={!video || Boolean(isNative && !nativeReady) || (room.inRoom && !room.isHost)}
           onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}>
           <Icon name={playing ? 'pause' : 'play'} size={19} />
         </button>
-        <button type="button" className="icon-button" aria-label="Next track" disabled={!video}
+        <button type="button" className="icon-button" aria-label="Next track" disabled={!video || (room.inRoom && !room.isHost)}
           onClick={() => step(1)}><Icon name="next" size={20} /></button>
         <button type="button" className={'icon-button' + (repeat ? ' is-active' : '')}
           aria-label={['Repeat off', 'Repeat queue', 'Repeat track'][repeat]}
-          aria-pressed={Boolean(repeat)} onClick={() => setRepeat((value) => (value + 1) % 3)}>
+          aria-pressed={Boolean(repeat)} disabled={room.inRoom} onClick={() => setRepeat((value) => (value + 1) % 3)}>
           <Icon name={repeat === 2 ? 'repeat-one' : 'repeat'} size={18} />
         </button>
       </div>
       <div className="seek">
         <span>{clock(time)}</span>
         <input aria-label="Playback position" type="range" min="0" max={duration || 1}
-          value={Math.min(time, duration)} disabled={!duration}
+          value={Math.min(time, duration)} disabled={!duration || (room.inRoom && !room.isHost)}
           onChange={(event) => seek(+event.target.value)} />
         <span>{clock(duration)}</span>
       </div>
@@ -1697,6 +1838,7 @@ export default function App() {
                 </div>
               </div>
               <button type="button" onClick={() => { closeAccountMenu(); navigate('Sync'); }}><Icon name="device" size={18} /> Account &amp; sync</button>
+              <button type="button" onClick={() => { closeAccountMenu(); navigate('Together'); }}><Icon name="people" size={18} /> Listen together</button>
               <button type="button" onClick={() => { closeAccountMenu(); openWrapped(); }}><Icon name="sparkle" size={18} /> Wrapped {new Date().getFullYear()}</button>
               <button type="button" onClick={() => { closeAccountMenu(); navigate('Settings'); }}><Icon name="settings" size={18} /> Settings</button>
               {isNative && <button type="button" onClick={() => { closeAccountMenu(); navigate('Offline'); }}><Icon name="download" size={18} /> Downloads</button>}
@@ -1715,6 +1857,8 @@ export default function App() {
               onClick={() => { expand(false); navigate('Search'); focusSearchField(); }}><Icon name="search" size={22} /> Search</button>
             <button type="button" className={page === 'Library' ? 'active' : ''} aria-current={page === 'Library' ? 'page' : undefined}
               onClick={() => { expand(false); navigate('Library'); }}><Icon name="library" size={22} /> Library</button>
+            <button type="button" className={page === 'Together' ? 'active' : ''} aria-current={page === 'Together' ? 'page' : undefined}
+              onClick={() => { expand(false); navigate('Together'); }}><Icon name="people" size={22} /> Together{room.inRoom && <span className="room-nav-dot" aria-label="In a room" />}</button>
           </nav>
 
           <div className="library-head">
@@ -1939,6 +2083,14 @@ export default function App() {
                 )}
               </div>
 
+              {room.inRoom && (
+                <div className="room-banner" role="status">
+                  <Icon name="people" size={18} />
+                  <span>In room <strong>{room.code}</strong> — tapping a song adds it to the shared queue ({room.myUpcoming}/5 waiting).</span>
+                  <button type="button" className="text-link" onClick={() => navigate('Together')}>Open room</button>
+                </div>
+              )}
+
               {!hasSearch && !query.trim() ? (
                 <div className="search-idle">
                   {recentSearches.length > 0 && (
@@ -1967,6 +2119,9 @@ export default function App() {
                       </button>
                       <button type="button" className="browse-card browse-purple" onClick={() => navigate('Queue')}>
                         <strong>Queue</strong><small>{queue.length} tracks</small><Icon name="queue" size={44} />
+                      </button>
+                      <button type="button" className="browse-card browse-pink" onClick={() => navigate('Together')}>
+                        <strong>Listen Together</strong><small>{room.inRoom ? `Room ${room.code} · ${room.members.length} ${room.members.length === 1 ? 'person' : 'people'}` : 'Listen in sync with friends'}</small><Icon name="people" size={44} />
                       </button>
                     </div>
                   </section>
@@ -2390,7 +2545,8 @@ export default function App() {
             <div className="view queue-view">
               <div className="page-head">
                 <h1>Queue</h1>
-                {queue.length > 0 && <button type="button" className="secondary" onClick={() => {
+                {room.inRoom && <span className="room-queue-note">Shared room queue — manage it in <button type="button" className="text-link" onClick={() => navigate('Together')}>Together</button></span>}
+                {!room.inRoom && queue.length > 0 && <button type="button" className="secondary" onClick={() => {
                   setQueue([]);
                   setActionMessage('Queue cleared');
                 }}>Clear queue</button>}
@@ -2416,14 +2572,14 @@ export default function App() {
                       <span className="row-copy"><strong>{item.video.title}</strong><small>{item.video.author_name}</small></span>
                     </button>
                     <div className="queue-actions">
-                      {editableQueue && index > currentQueueIndex && dragHandle('queue', index, (from, to) => {
+                      {editableQueue && !room.inRoom && index > currentQueueIndex && dragHandle('queue', index, (from, to) => {
                         if (from === to || to <= currentQueueIndex) return;
                         const ordered = [...queue];
                         ordered.splice(to, 0, ...ordered.splice(from, 1));
                         if (isNative && current) nativeEditQueue(item.key, to - from);
                         setQueue(ordered);
                       })}
-                      {editableQueue && index > currentQueueIndex && [-1, 1].map((direction) => (
+                      {editableQueue && !room.inRoom && index > currentQueueIndex && [-1, 1].map((direction) => (
                         <button type="button" className="icon-button" key={direction}
                           aria-label={direction < 0 ? 'Move up' : 'Move down'}
                           disabled={index <= currentQueueIndex || index + direction <= currentQueueIndex
@@ -2435,7 +2591,7 @@ export default function App() {
                             setQueue(ordered);
                           }}><Icon name="chevron-down" size={16} className={direction < 0 ? 'flip-y' : ''} /></button>
                       ))}
-                      {editableQueue && index > currentQueueIndex && (
+                      {editableQueue && !room.inRoom && index > currentQueueIndex && (
                         <button type="button" className="icon-button" aria-label="Remove from queue"
                           onClick={() => {
                             if (isNative && current) nativeEditQueue(item.key, 0);
@@ -2455,6 +2611,17 @@ export default function App() {
                 </div>
               )}
             </div>
+          )}
+
+          {page === 'Together' && (
+            <Together
+              room={room}
+              playing={playing}
+              defaultName={syncSession?.user.email?.split('@')[0] || ''}
+              onCreate={createRoom}
+              onJoin={joinRoom}
+              onBrowse={() => navigate('Search')}
+            />
           )}
 
           {page === 'Offline' && (
@@ -2880,12 +3047,19 @@ export default function App() {
         </div>
 
         <button type="button" className="mini-play" aria-label={playing ? 'Pause' : 'Play'}
-          disabled={!video || Boolean(isNative && !nativeReady)}
+          disabled={!video || Boolean(isNative && !nativeReady) || (room.inRoom && !room.isHost)}
           onClick={() => (playing ? player.current?.pauseVideo?.() : player.current?.playVideo?.())}>
           <Icon name={playing ? 'pause' : 'play'} size={20} />
         </button>
         <progress className="mini-progress" aria-label="Playback progress" value={Math.min(time, duration)} max={duration || 1} />
       </footer>
+
+      {room.inRoom && page !== 'Together' && (
+        <button type="button" className="room-chip" onClick={() => { expand(false); navigate('Together'); }}>
+          <span className="room-chip-dot" aria-hidden="true" />
+          Together · {room.code} · {room.members.length} {room.members.length === 1 ? 'person' : 'people'}
+        </button>
+      )}
 
       <nav className="mobile-tabs" aria-label="Main navigation">
         <button type="button" className={page === 'Home' ? 'active' : ''} aria-current={page === 'Home' ? 'page' : undefined}
