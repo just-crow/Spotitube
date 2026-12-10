@@ -1,6 +1,6 @@
 {
   "name": "spotitube",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "description": "Spotitube music player for Windows and Android",
   "main": "desktop/main.mjs",
   "scripts": {
