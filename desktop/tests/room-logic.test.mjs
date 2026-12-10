@@ -87,6 +87,34 @@ test('correction: wrong track rebuilds, drift seeks, play state follows', () => 
   assert.deepEqual(decideCorrection({ ...base, beat: { key: null, pos: 0, playing: false, hostNow: 0 }, stateKey: 'a', stateTime: 0, statePlaying: true }), { kind: 'pause' });
 });
 
+test('correction: play-state mismatch outranks drift (host pause/resume)', () => {
+  const queue = [entry('a', 'u1'), entry('b', 'u2')];
+  const base = { queue, suppressUntil: 0, now: 1000, offsetReady: true, loading: false };
+  // Host paused at 10s; guest kept playing to 25s. Must pause, not seek —
+  // seeking first loops the same seconds forever.
+  const pausedBeat = { key: 'b', pos: 10, playing: false, hostNow: 5000 };
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: pausedBeat, expected: 10, stateKey: 'b', stateTime: 25, statePlaying: true }),
+    { kind: 'pause' },
+  );
+  // Both paused but at different positions: now drift may seek silently.
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: pausedBeat, expected: 10, stateKey: 'b', stateTime: 25, statePlaying: false }),
+    { kind: 'seek', positionSec: 10 },
+  );
+  // Host resumed and is at 40s; guest still paused at 10s. Must play, not seek.
+  const playingBeat = { key: 'b', pos: 10, playing: true, hostNow: 5000 };
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: playingBeat, expected: 40, stateKey: 'b', stateTime: 10, statePlaying: false }),
+    { kind: 'play' },
+  );
+  // While buffering, neither pause nor seek is forced.
+  assert.deepEqual(
+    decideCorrection({ ...base, beat: pausedBeat, expected: 10, stateKey: 'b', stateTime: 25, statePlaying: true, loading: true }),
+    { kind: 'none' },
+  );
+});
+
 test('host succession picks the earliest joiner, not the departed host', () => {
   const members = [{ id: 'host', seq: 0 }, { id: 'late', seq: 3 }, { id: 'early', seq: 1 }, { id: 'mid', seq: 2 }];
   assert.equal(nextHostId(members, 'host'), 'early');

@@ -150,11 +150,18 @@ export function decideCorrection(args: CorrectionInput): Correction {
     return { kind: 'playqueue', index, positionSec: Math.max(0, expected) };
   }
 
-  if (!offsetReady || loading) return { kind: 'none' };
+  if (loading) return { kind: 'none' };
+
+  // Play-state mismatch outranks drift: if the host paused, seeking a still-
+  // playing guest back to the frozen position every tick just loops the same
+  // seconds forever — pause first, then let drift seek while both are paused.
+  // (Symmetric on resume: play first, the seek would otherwise creep forever.)
+  if (beat.playing !== statePlaying) return { kind: beat.playing ? 'play' : 'pause' };
+
+  if (!offsetReady) return { kind: 'none' };
 
   const drift = expected - stateTime;
   if (Math.abs(drift) > DRIFT_TOLERANCE_SEC) return { kind: 'seek', positionSec: Math.max(0, expected) };
-  if (beat.playing !== statePlaying) return { kind: beat.playing ? 'play' : 'pause' };
   return { kind: 'none' };
 }
 
