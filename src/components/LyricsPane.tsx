@@ -8,6 +8,12 @@ import { chooseLyrics, searchLyricsMatches, type LyricsMatch } from '../lib/lyri
 import { readOffset, writeOffset } from '../lib/lyrics-offset';
 import type { Video, LyricWord, LyricLine } from '../types';
 import type { LyricsState } from '../hooks/useLyrics';
+import { Icon } from './Icon';
+import {
+  castLyricsVote, clearLyricsDismissal, dismissLyrics, fetchSharedLyrics, feedbackKey,
+  lyricsTextKey, readLyricsFeedback, recordLyricsVote, shouldApplyShared, uploadSharedLyrics,
+  writeLyricsFeedback, type FeedbackState, type SharedLyrics,
+} from '../lib/lyrics-share';
 
 
 const TimedWords = memo(function TimedWords({ words, active, read, offset }: {
@@ -137,7 +143,10 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       clearTimeout(closeTimer.current); setClosing(false); setFullscreen(true); setFollowing(true);
     }
   }, [fullscreenRequest]);
-  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); setPasteFor(undefined); setPasteText(''); }, [video?.id]);
+  const [shared, setShared] = useState<{ id: string; key: string; result: SharedLyrics }>();
+  const [feedback, setFeedback] = useState<FeedbackState>(() => readLyricsFeedback());
+  const [shareNotice, setShareNotice] = useState('');
+  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); setPasteFor(undefined); setPasteText(''); setShared(undefined); setShareNotice(''); }, [video?.id]);
   const [offset, setOffset] = useState(0);
   const activeRef = useRef<HTMLParagraphElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -176,6 +185,7 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   // itself, so a display offset must not fragment their cache or move the search.
   const alignmentOffset = sourceLines.length ? offset : 0;
   const key = JSON.stringify(input);
+  const textKey = useMemo(() => lyricsTextKey(input), [key]);
   const [generated, setGenerated] = useState<{ id: string; key: string; lines: LyricLine[] }>();
   const [job, setJob] = useState({ stage: '', progress: 0 });
   useEffect(() => {
@@ -212,7 +222,34 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     const timer = window.setInterval(refresh, 1000);
     return () => { disposed = true; window.clearInterval(timer); };
   }, [video?.id, key, alignmentOffset]);
-  const lines = generated && generated.id === video?.id && generated.key === key ? generated.lines : sourceLines;
+
+  // Shared word timings other listeners rated good: fetched once per track.
+  useEffect(() => {
+    if (!video || key === '[]') return;
+    const id = video.id;
+    let disposed = false;
+    void fetchSharedLyrics(id, textKey).then((result) => {
+      if (!disposed && result) setShared({ id, key: textKey, result });
+    });
+    return () => { disposed = true; };
+  }, [video?.id, textKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const feedbackEntry = video ? feedback[feedbackKey(video.id, textKey)] : undefined;
+  const dismissedLyrics = Boolean(feedbackEntry?.dismissed);
+  const generatedActive = !dismissedLyrics && generated && generated.id === video?.id && generated.key === key
+    ? generated : undefined;
+  const sharedResult = shared && video && shared.id === video.id && shared.key === textKey ? shared.result : undefined;
+  const sharedActive = !generatedActive && sharedResult && shouldApplyShared({
+    aggregate: sharedResult.aggregate,
+    myVote: feedbackEntry?.vote ?? 0,
+    dismissed: dismissedLyrics,
+  }) ? sharedResult : undefined;
+  const lines = generatedActive ? generatedActive.lines : sharedActive ? sharedActive.lines : sourceLines;
+  const usingGenerated = Boolean(generatedActive);
+  const usingShared = Boolean(sharedActive);
+  const feedbackTarget = generatedActive ? { kind: 'local' as const, lines: generatedActive.lines }
+    : sharedActive ? { kind: 'shared' as const, lines: sharedActive.lines } : undefined;
+  const myVote = feedbackEntry?.vote ?? 0;
   const timedLineCount = lines.filter(line => line.words?.length).length;
   const lyricLineCount = lines.filter(line => /\p{L}/u.test(line.text)).length;
   const timingLabel = timedLineCount === 0 ? 'Synced lyrics' : timedLineCount < lyricLineCount
@@ -222,6 +259,12 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   const prompt = timingPrompt && timingPrompt.id === video?.id && timingPrompt.key === key ? timingPrompt : undefined;
   async function startTiming(id: string) {
     setTimingPrompt(undefined);
+    // Explicitly (re)generating is a vote of confidence: undismiss timings.
+    if (video) {
+      const next = clearLyricsDismissal(feedback, feedbackKey(video.id, textKey));
+      setFeedback(next);
+      writeLyricsFeedback(next);
+    }
     if (await bridge?.startLyricsTiming?.(id, key, alignmentOffset)) {
       setJob({ stage: 'Preparing', progress: 0 });
       if (state.status === 'ready') {
@@ -230,6 +273,50 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     }
     else setJob({ stage: 'Could not start word timing. Try again after the current job finishes.', progress: 0 });
   }
+  async function refreshShared() {
+    if (!video) return;
+    const fresh = await fetchSharedLyrics(video.id, textKey);
+    if (fresh) setShared({ id: video.id, key: textKey, result: fresh });
+  }
+
+  /**
+   * Rate the generated/shared timings on screen. Good local timings are
+   * published to the shared pool so other listeners get word-synced lyrics
+   * too; a downvote reverts this device to the normal lyrics (via the
+   * recorded dismissal) and demotes the shared copy for everyone.
+   */
+  async function rateGenerated(vote: 1 | -1) {
+    if (!video || !feedbackTarget) return;
+    const entryKey = feedbackKey(video.id, textKey);
+    const next = recordLyricsVote(feedback, entryKey, vote);
+    setFeedback(next);
+    writeLyricsFeedback(next);
+    if (vote > 0) {
+      if (feedbackTarget.kind === 'local') {
+        const sharedOk = await uploadSharedLyrics(video.id, textKey, feedbackTarget.lines);
+        const voteOk = await castLyricsVote(video.id, textKey, 1);
+        setShareNotice(sharedOk && voteOk ? 'Shared with other listeners — thanks!'
+          : sharedOk ? 'Shared with other listeners.'
+          : 'Rating saved. Sharing is unavailable right now.');
+      } else {
+        const voteOk = await castLyricsVote(video.id, textKey, 1);
+        setShareNotice(voteOk ? 'Thanks for rating!' : 'Rating saved on this device.');
+      }
+      await refreshShared();
+    } else {
+      void castLyricsVote(video.id, textKey, -1);
+      setShareNotice('Back to the normal lyrics.');
+    }
+  }
+
+  function useNormalLyrics() {
+    if (!video) return;
+    const next = dismissLyrics(feedback, feedbackKey(video.id, textKey));
+    setFeedback(next);
+    writeLyricsFeedback(next);
+    setShareNotice('Showing the normal lyrics.');
+  }
+
   const generating = ['Preparing', 'Downloading model', 'Fetching audio', 'Aligning lyrics', 'Checking word boundaries with Whisper', 'Waiting to resume analysis'].includes(job.stage);
   // Offer timing whenever any lyric line still lacks words, so partial lrcmux timing
   // can be completed instead of hiding the control after the first word-timed line.
@@ -302,10 +389,27 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     </button>
     </div>
     <div className="lyrics-track"><strong>{video?.title || 'Your next sing-along'}</strong><small>{video?.author_name}</small></div>
+    {feedbackTarget && video && (
+      <div className="lyrics-feedback" role="group" aria-label="Rate word timing">
+        <span>{usingGenerated ? 'Generated word timing — accurate?'
+          : sharedActive?.promoted ? 'Community word-synced lyrics — accurate?'
+          : 'Shared word timing — accurate?'}</span>
+        <button type="button" className={'lyrics-rate' + (myVote > 0 ? ' is-rated' : '')}
+          aria-label="Good word timing" aria-pressed={myVote > 0}
+          onClick={() => void rateGenerated(1)}><Icon name="thumb-up" size={15} /></button>
+        <button type="button" className={'lyrics-rate' + (myVote < 0 ? ' is-rated' : '')}
+          aria-label="Bad word timing, use normal lyrics" aria-pressed={myVote < 0}
+          onClick={() => void rateGenerated(-1)}><Icon name="thumb-down" size={15} /></button>
+        {myVote === 0 && <button type="button" className="lyrics-rate-text" onClick={useNormalLyrics}>Use normal lyrics</button>}
+      </div>
+    )}
+    {shareNotice && <small className="lyrics-share-notice" role="status">{shareNotice}</small>}
     {video && <details className="lyrics-options">
       <summary>Lyrics options</summary>
       <div className="lyrics-option-controls">
         {lines.length > 0 && <small>{timingLabel}</small>}
+        {usingShared && <small>{sharedActive?.promoted ? 'Top-rated community word timing' : 'Shared word timing from another listener'}</small>}
+        {usingGenerated && myVote > 0 && <small>Shared with other listeners</small>}
         {state.status === 'ready' && state.lyrics.source && <small>{state.lyrics.source}</small>}
     {timingControl}
     {prompt && <div className="lyrics-paste" role="group" aria-label="Start word timing">

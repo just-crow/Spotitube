@@ -2,7 +2,8 @@ import { Fragment, useState } from 'react';
 import { MAX_UPCOMING_PER_PERSON, normalizeRoomCode } from '../lib/room-logic';
 import { read, write } from '../lib/storage';
 import type { Room } from '../hooks/useRoom';
-import { Cover } from './Cover';
+import { Cover, PlaylistCover } from './Cover';
+import { clock } from '../lib/format';
 import { Icon } from './Icon';
 
 const NAME_KEY = 'spotitube-room-name';
@@ -107,6 +108,8 @@ export function Together({
     }
   }
 
+  const totalSeconds = room.queue.reduce((sum, item) => sum + (item.video.duration || 0), 0);
+
   return (
     <div className="view together-view">
       <div className="page-head">
@@ -119,18 +122,26 @@ export function Together({
         </div>
       </div>
 
-      <section className="settings-card room-card">
-        <div className="room-code-row">
-          <div>
-            <small>Room code</small>
-            <strong className="room-code">{room.code}</strong>
-          </div>
-          <button type="button" className="secondary" onClick={copyInvite}>
-            <Icon name="share" size={16} /> {copied ? 'Copied!' : 'Copy invite'}
-          </button>
+      <header className="collection-hero room-hero">
+        <PlaylistCover tracks={room.queue.map((item) => item.video)} className="collection-art" />
+        <div className="collection-copy">
+          <span className="collection-type">Listen together room</span>
+          <h1 className="room-code-title">{room.code}</h1>
+          <p>{room.queue.length} songs{totalSeconds ? ` · ${clock(totalSeconds)}` : ''} · {room.members.length} {room.members.length === 1 ? 'person' : 'people'}</p>
+          <p className="room-status-line" role="status">{room.status || 'Listening together'}</p>
+          {!room.isHost && !room.personalHold && (
+            <p className="room-copy">
+              Following <strong>{room.hostName || 'the host'}</strong> — playback controls stay with them.
+              Your volume and mute are still yours.
+            </p>
+          )}
         </div>
-        <p className="room-status" role="status">{room.status}</p>
+        <button type="button" className="secondary room-invite-btn" onClick={copyInvite}>
+          <Icon name="share" size={16} /> {copied ? 'Copied!' : 'Copy invite'}
+        </button>
+      </header>
 
+      <section>
         <div className="room-members" aria-label="People in this room">
           {room.members.map((member) => (
             <span className={'member-chip' + (member.isHost ? ' is-host' : '')} key={member.id}>
@@ -151,12 +162,6 @@ export function Together({
           <span>You have {room.myUpcoming}/{MAX_UPCOMING_PER_PERSON} songs waiting</span>
         </div>
 
-        {!room.isHost && (
-          <p className="room-copy">
-            Following <strong>{room.hostName || 'the host'}</strong> — playback controls stay with them.
-            Your volume and mute are still yours.
-          </p>
-        )}
       </section>
 
       <section className="room-queue-head">
@@ -171,19 +176,23 @@ export function Together({
         <div className="room-queue">
           {room.queue.map((item, index) => {
             const isCurrent = item.key === room.currentKey;
+            const isPlayed = currentIndex > 0 && index < currentIndex;
             const canRemove = index > currentIndex && (item.byId === room.myId || room.isHost);
             return (
               <Fragment key={item.key}>
+                {index === 0 && currentIndex > 0 && <h2 className="queue-section-title">Played</h2>}
+                {index === currentIndex && currentIndex >= 0 && <h2 className="queue-section-title">Now playing</h2>}
                 {index === currentIndex + 1 && <h2 className="queue-section-title">Up next</h2>}
-                <div className={'queue-row' + (isCurrent ? ' is-current' : '')}>
-                  <span className="queue-index" aria-hidden="true">{isCurrent
+                <div className={'room-row' + (isCurrent ? ' is-current' : '') + (isPlayed ? ' is-played' : '')}>
+                  <span className="room-row-index" aria-hidden="true">{isCurrent
                     ? <span className={'playing-bars' + (playing ? ' is-animated' : '')}><i /><i /><i /></span>
                     : index + 1}</span>
-                  <Cover src={item.video.thumbnail_url} className="row-art" rounded="sm" />
+                  <Cover src={item.video.thumbnail_url} className="room-row-art" rounded="sm" />
                   <span className="row-copy">
                     <strong>{item.video.title}</strong>
                     <small>{item.video.author_name} · added by {item.byName}</small>
                   </span>
+                  {item.video.duration ? <span className="row-duration">{clock(item.video.duration)}</span> : null}
                   {canRemove && (
                     <button type="button" className="icon-button" aria-label={`Remove ${item.video.title} from the room queue`}
                       onClick={() => room.removeSong(item.key)}>

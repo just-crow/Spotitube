@@ -697,6 +697,19 @@ small { font-size: 12px; }
 .room-queue-head h2 { margin: 0; font-size: 20px; }
 .room-queue-head .primary { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; }
 .room-queue-note { color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.room-hero { padding-bottom: 10px; }
+.collection-copy .room-code-title { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .14em; color: var(--accent); }
+.collection-copy .room-status-line { margin-top: 6px; font-size: 12px; }
+.room-invite-btn { margin-left: auto; align-self: center; display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.room-queue { display: flex; flex-direction: column; gap: 2px; }
+.room-row { display: flex; align-items: center; gap: 12px; padding: 7px 8px; border-radius: var(--radius-sm); min-width: 0; }
+.room-row:hover { background: #ffffff0f; }
+.room-row.is-current { background: #ffffff0a; }
+.room-row.is-current .row-copy strong { color: var(--accent); }
+.room-row.is-played .row-copy { opacity: .55; }
+.room-row .row-copy { flex: 1; }
+.room-row-index { width: 28px; flex: none; display: grid; place-items: center; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.room-row-art { width: 44px; height: 44px; flex: none; border-radius: var(--radius-sm); }
 .room-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #1ed76014; border: 1px solid #1ed76040; border-radius: var(--radius-sm); padding: 10px 14px; margin-bottom: 16px; }
 .room-banner .icon-svg { color: var(--accent); }
 .room-following { display: flex; align-items: center; gap: 6px; justify-content: center; color: var(--muted); font-size: 12px; margin: 0 0 2px; }
@@ -1026,6 +1039,13 @@ small { font-size: 12px; }
 .lyrics-heading button { font-size: 11px; border-radius: var(--radius-sm); padding: 8px 10px; }
 .lyrics-heading button:hover { background: #ffffff10; color: #fff; }
 .lyrics-match-toggle { display: flex; justify-content: space-between; align-items: center; width: 100%; color: var(--muted); background: #ffffff06; border: 1px solid var(--line-soft); }
+.lyrics-feedback { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+.lyrics-rate { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line-soft); color: var(--muted); background: #ffffff06; }
+.lyrics-rate:hover { color: #fff; background: #ffffff10; }
+.lyrics-rate.is-rated { color: #000; background: var(--accent); border-color: var(--accent); }
+.lyrics-rate-text { color: var(--muted); text-decoration: underline; padding: 4px 2px; }
+.lyrics-rate-text:hover { color: #fff; }
+.lyrics-share-notice { color: var(--accent); }
 .lyrics-paste { display: grid; gap: 8px; width: 100%; max-width: 420px; align-self: center; }
 .lyrics-paste textarea { width: 100%; resize: vertical; padding: 10px; border: 1px solid #ffffff30; border-radius: var(--radius-sm); background: #101010; color: #fff; font: inherit; }
 .lyrics-match-toggle span { font-size: 16px; line-height: 1; }

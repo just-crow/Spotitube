@@ -55,6 +55,7 @@ type PersistedRoom = {
   code: string;
   myId: string;
   name: string;
+  isHost: boolean;
   queue: RoomEntry[];
   seq: Record<string, number>;
   nextSeq: number;
@@ -852,7 +853,7 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   useEffect(() => {
     if (phase === 'inroom') {
       const saved: PersistedRoom = {
-        code, myId, name: myNameRef.current, queue: queueRef.current,
+        code, myId, name: myNameRef.current, isHost: isHostRef.current, queue: queueRef.current,
         seq: seqMapRef.current, nextSeq: nextSeqRef.current,
         currentKey: currentKeyRef.current, hold: personalHoldRef.current,
       };
@@ -888,6 +889,19 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     setStatus('Rejoining room…');
     setPhaseBoth('connecting');
     openSession(saved.code);
+    if (saved.isHost) {
+      // Sole-host resurrection: if this device was hosting and nobody else is
+      // in the room, no snapshot will ever arrive (there is no other host).
+      // Re-claim hosting with the restored queue instead of timing out.
+      window.setTimeout(() => {
+        if (phaseRef.current !== 'connecting') return;
+        if (presenceRef.current.length !== 1 || presenceRef.current[0]?.id !== myId) return;
+        clearJoinTimers();
+        setPhaseBoth('inroom');
+        claimHost();
+        setStatus('Listening together');
+      }, 5000);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

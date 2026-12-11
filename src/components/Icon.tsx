@@ -49,7 +49,9 @@ export type IconName =
   | 'share'
   | 'people'
   | 'crown'
-  | 'sparkle';
+  | 'sparkle'
+  | 'thumb-up'
+  | 'thumb-down';
 
 const paths: Record<IconName, ReactNode> = {
   home: <><path d="M3 10.8 12 3l9 7.8" /><path d="M5.5 9.5V21h13V9.5" /><path d="M9.5 21v-6h5v6" /></>,
@@ -101,6 +103,8 @@ const paths: Record<IconName, ReactNode> = {
   people: <><circle cx="9" cy="8" r="3.5" /><path d="M2.5 20c.8-3.4 3.4-5 6.5-5s5.7 1.6 6.5 5" /><circle cx="17.5" cy="9" r="2.5" /><path d="M16.2 15.1c2.4.3 4.3 1.8 5 4.9" /></>,
   crown: <><path d="m3 17 2.5-8L10 13l2-6 2 6 4.5-4L21 17Z" /><path d="M4 20h16" /></>,
   sparkle: <><path d="M12 3v4" /><path d="M12 17v4" /><path d="M3 12h4" /><path d="M17 12h4" /><path d="m5.6 5.6 2.8 2.8" /><path d="m15.6 15.6 2.8 2.8" /><path d="m18.4 5.6-2.8 2.8" /><path d="m8.4 15.6-2.8 2.8" /></>,
+  'thumb-up': <><path d="M7 21v-9" /><path d="M7 12 12 3.5c1.2 0 2 .9 1.9 2L13.2 9H20a2 2 0 0 1 2 2.4l-1.1 7.2A2 2 0 0 1 18.9 20H8a1 1 0 0 1-1-1Z" /></>,
+  'thumb-down': <><path d="M17 3v9" /><path d="M17 12 12 20.5c-1.2 0-2-.9-1.9-2l.7-3.5H4a2 2 0 0 1-2-2.4l1.1-7.2A2 2 0 0 1 5.1 4H16a1 1 0 0 1 1 1Z" /></>,
 };
 
 export function Icon({ name, size = 24, className = '', ...props }: { name: IconName; size?: number; className?: string } & Omit<SVGProps<SVGSVGElement>, 'name'>) {
