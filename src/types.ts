@@ -41,4 +41,11 @@ export type NativeState = {
   editableQueue?: boolean;
   index?: number;
   count?: number;
+  /** Diagnostics (plan §9): local labels only, never stream URLs. */
+  format?: string;
+  prepareMs?: number;
+  source?: string;
+  interruptions?: number;
+  nextStatus?: string;
+  transferBps?: number;
 };

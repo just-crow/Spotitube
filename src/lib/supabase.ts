@@ -1,6 +1,7 @@
 import { createClient, type Session } from '@supabase/supabase-js';
 import type { Playlist, Video } from '../types';
 import { read, write } from './storage';
+import type { PlaybackSettings } from './playback/playback-settings';
 
 /**
  * The publishable key is public by design (it identifies the project, not a
@@ -38,6 +39,8 @@ export type SyncSnapshot = {
   recent: Video[];
   playlists: Playlist[];
   resume: ResumePosition | null;
+  /** Playback preferences only; device-local paths/cache stay local. */
+  playbackPrefs?: PlaybackSettings | null;
   updatedAt: string;
 };
 
@@ -84,26 +87,34 @@ export async function updatePassword(newPassword: string): Promise<string | null
 }
 
 export async function pullState(userId: string): Promise<SyncSnapshot | null> {
-  const { data, error } = await supabase
+  const base = 'likes,history,recent,playlists,resume,updated_at';
+  let result = await supabase
     .from('spotitube_state')
-    .select('likes,history,recent,playlists,resume,updated_at')
+    .select(base + ',playback_prefs')
     .eq('user_id', userId)
     .maybeSingle();
+  if (result.error && /playback_prefs|column/i.test(result.error.message)) {
+    // Database predates the playback_prefs migration: sync without it.
+    result = await supabase.from('spotitube_state').select(base).eq('user_id', userId).maybeSingle();
+  }
+  const { data, error } = result;
   if (error) throw new Error(error.message);
   if (!data) return null;
+  const row = data as unknown as Record<string, unknown>;
   return {
-    likes: Array.isArray(data.likes) ? data.likes : [],
-    history: Array.isArray(data.history) ? data.history : [],
-    recent: Array.isArray(data.recent) ? data.recent : [],
-    playlists: Array.isArray(data.playlists) ? data.playlists : [],
-    resume: (data.resume as ResumePosition | null) ?? null,
-    updatedAt: data.updated_at,
+    likes: Array.isArray(row.likes) ? (row.likes as string[]) : [],
+    history: Array.isArray(row.history) ? (row.history as string[]) : [],
+    recent: Array.isArray(row.recent) ? (row.recent as Video[]) : [],
+    playlists: Array.isArray(row.playlists) ? (row.playlists as Playlist[]) : [],
+    resume: (row.resume as ResumePosition | null) ?? null,
+    playbackPrefs: (row.playback_prefs as PlaybackSettings | null) ?? null,
+    updatedAt: row.updated_at as string,
   };
 }
 
 export async function pushState(userId: string, snapshot: Omit<SyncSnapshot, 'updatedAt'>): Promise<string> {
   const updatedAt = new Date().toISOString();
-  const { error } = await supabase.from('spotitube_state').upsert({
+  const base = {
     user_id: userId,
     likes: snapshot.likes,
     history: snapshot.history,
@@ -111,7 +122,11 @@ export async function pushState(userId: string, snapshot: Omit<SyncSnapshot, 'up
     playlists: snapshot.playlists,
     resume: snapshot.resume,
     updated_at: updatedAt,
-  });
+  };
+  let { error } = await supabase.from('spotitube_state').upsert({ ...base, playback_prefs: snapshot.playbackPrefs ?? null });
+  if (error && /playback_prefs|column/i.test(error.message)) {
+    ({ error } = await supabase.from('spotitube_state').upsert(base));
+  }
   if (error) throw new Error(error.message);
   return updatedAt;
 }

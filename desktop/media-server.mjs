@@ -6,16 +6,29 @@ import { pipeline } from 'node:stream/promises';
 import { validId } from './catalog.mjs';
 
 /** Loopback-only, unguessable URLs give Chromium standard HTTP range/seek behavior. */
-export async function createMediaServer(catalog, downloads, fetcher) {
+export async function createMediaServer(catalog, downloads, fetcher, localMusic = null) {
   const token = crypto.randomBytes(32).toString('hex');
   const server = http.createServer(async (req, res) => {
-    const match = new RegExp(`^/${token}/([\\w-]{11})(?:\\?.*)?$`).exec(req.url || '');
+    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const match = new RegExp(`^/${token}/([\\w-]{11})$`).exec(requestUrl.pathname);
     if (!match || !validId(match[1]) || !['GET', 'HEAD'].includes(req.method) || (req.headers.origin && !['spotitube://app', 'null'].includes(req.headers.origin))) { res.writeHead(403).end(); return; }
     const controller = new AbortController();
     res.on('close', () => controller.abort());
     const headers = { 'access-control-allow-origin': req.headers.origin === 'null' ? 'null' : 'spotitube://app', 'access-control-expose-headers': 'Content-Length, Content-Range', 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=300' };
     try {
-      const file = downloads.local(match[1]);
+      const id = match[1];
+      // Resolve the exact source the selection layer chose ("local",
+      // "offline", "cache") so preference order is honoured end-to-end.
+      const source = requestUrl.searchParams.get('v');
+      const download = source === 'local' || source === 'cache' ? null : downloads.local(id);
+      const localFile = source === 'local'
+        ? (localMusic?.localFileFor?.(id) || localMusic?.fileFor?.(id) || null)
+        : source === 'cache'
+          ? (localMusic?.cacheFileFor?.(id) || null)
+          : source === 'offline'
+            ? null
+            : (download || localMusic?.fileFor?.(id) || null);
+      const file = download || localFile;
       if (file) {
         const size = fs.statSync(file).size; let start = 0, end = size - 1;
         const range = req.headers.range;
@@ -26,10 +39,11 @@ export async function createMediaServer(catalog, downloads, fetcher) {
           else { start = Number(parsed[1]); if (parsed[2]) end = Math.min(end, Number(parsed[2])); }
           if (start > end || start >= size) { res.writeHead(416, { ...headers, 'Content-Range': `bytes */${size}` }).end(); return; }
         }
-        res.writeHead(range ? 206 : 200, { ...headers, 'Content-Type': downloads.mime(match[1]), 'Content-Length': end - start + 1, ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}) });
+        const contentType = download ? downloads.mime(id) : (localMusic?.mimeFor?.(file) || downloads.mime(id));
+        res.writeHead(range ? 206 : 200, { ...headers, 'Content-Type': contentType, 'Content-Length': end - start + 1, ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}) });
         if (req.method === 'HEAD') res.end(); else await pipeline(fs.createReadStream(file, { start, end }), res, { signal: controller.signal });
       } else {
-        const stream = await catalog.resolve(match[1]);
+        const stream = await catalog.resolve(id);
         // A bounded HTTP response lets Chromium fetch/seek in small chunks rather
         // than leaving a whole-track request open and potentially throttled.
         const requested = req.headers.range;

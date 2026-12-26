@@ -8,8 +8,13 @@ create table if not exists public.spotitube_state (
   recent jsonb not null default '[]'::jsonb,
   playlists jsonb not null default '[]'::jsonb,
   resume jsonb,
+  playback_prefs jsonb,
   updated_at timestamptz not null default now()
 );
+
+-- Databases created before playback-preference sync existed:
+alter table public.spotitube_state
+  add column if not exists playback_prefs jsonb;
 
 alter table public.spotitube_state enable row level security;
 

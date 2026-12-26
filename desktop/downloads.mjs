@@ -6,7 +6,7 @@ import { validId } from './catalog.mjs';
 
 export class Downloads {
   constructor(directory, catalog, changed, fetcher = fetch) {
-    this.directory = directory; this.catalog = catalog; this.changed = changed; this.fetcher = fetcher; this.jobs = []; this.active = new Map(); this.stopping = false;
+    this.directory = directory; this.catalog = catalog; this.changed = changed; this.fetcher = fetcher; this.jobs = []; this.active = new Map(); this.stopping = false; this.playbackSensitive = false;
     fs.mkdirSync(directory, { recursive: true });
     this.manifest = path.join(directory, 'queue.json');
     try { this.jobs = JSON.parse(fs.readFileSync(this.manifest, 'utf8')).filter(j => validId(j.id)); } catch {}
@@ -46,9 +46,15 @@ export class Downloads {
     fs.rmSync(this.file(id), { force: true }); fs.rmSync(this.file(id) + '.part', { force: true });
     this.jobs = this.jobs.filter(j => j.id !== id); this.save();
   }
+  /** Playback-aware scheduling: while audio is playing/recovering, downloads yield (1 stream instead of 3). */
+  setPlaybackSensitive(active) {
+    this.playbackSensitive = Boolean(active);
+    this.pump();
+  }
   pump() {
     if (this.stopping) return;
-    while (this.active.size < 3) {
+    const limit = this.playbackSensitive ? 1 : 3;
+    while (this.active.size < limit) {
       const job = this.jobs.find(j => j.status === 'queued'); if (!job) break;
       const controller = new AbortController(); this.active.set(job.id, controller);
       job.status = 'preparing'; this.save();

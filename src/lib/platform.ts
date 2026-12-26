@@ -1,4 +1,5 @@
 import type { Entry, NativeState, Video } from '../types';
+import type { PlaybackSettings } from './playback/playback-settings';
 import { createDesktopBridge, desktopAPI } from './desktop';
 
 /**
@@ -34,6 +35,17 @@ type AndroidBridge = {
   cancelDownload(id: string): void;
   retryDownload(id: string): void;
   setRoomKeepAlive?(active: boolean, code: string): void;
+  pickMusicFolder?(): void;
+  localMusic?(): string;
+  scanLocalMusic?(): void;
+  setLocalMatch?(localId: string, videoId: string): void;
+  setAdaptiveBuffering?(enabled: boolean): void;
+  cacheAudio?(id: string, title: string, artist: string, thumb: string): void;
+  setPlaybackPreferences?(json: string): void;
+  removeMusicFolder?(folder: string): void;
+  smartCacheStatus?(): string;
+  enforceSmartCache?(limitBytes: number, scoresJson: string, minFreeBytes: number): string;
+  clearSmartCache?(): number;
 };
 
 type IosMessage = {
@@ -396,6 +408,112 @@ export async function nativeDownloads(): Promise<OfflineItem[]> {
   } catch {
     return [];
   }
+}
+
+/* ---------- local music + smart cache (plan §5/§4) ---------- */
+
+export type LocalRecording = {
+  id: string;
+  path?: string;
+  uri?: string;
+  title: string;
+  artist: string;
+  album?: string;
+  durationSec?: number;
+  sizeBytes?: number;
+  format?: string;
+};
+
+export type LocalMusicState = {
+  folders: string[];
+  recordings: LocalRecording[];
+  matches: Record<string, string>;
+};
+
+export async function nativeLocalMusic(): Promise<LocalMusicState | null> {
+  if (desktopAPI) {
+    try { return (await desktopAPI.invoke('localMusic')) as LocalMusicState; } catch { return null; }
+  }
+  if (androidBridge?.localMusic) {
+    try {
+      const parsed = JSON.parse(androidBridge.localMusic());
+      return {
+        folders: Array.isArray(parsed.folders) ? parsed.folders : [],
+        recordings: Array.isArray(parsed.recordings) ? parsed.recordings : [],
+        matches: parsed.matches && typeof parsed.matches === 'object' ? parsed.matches : {},
+      };
+    } catch { return null; }
+  }
+  return null;
+}
+
+export async function nativePickMusicFolders(): Promise<LocalMusicState | null> {
+  if (desktopAPI) {
+    try { return (await desktopAPI.invoke('pickMusicFolders')) as LocalMusicState; } catch { return null; }
+  }
+  androidBridge?.pickMusicFolder?.();
+  return nativeLocalMusic();
+}
+
+export async function nativeScanLocalMusic(): Promise<void> {
+  if (desktopAPI) { await desktopAPI.invoke('scanLocalMusic').catch(() => {}); return; }
+  androidBridge?.scanLocalMusic?.();
+}
+
+export async function nativeSetLocalMatch(localId: string, videoId: string | null): Promise<void> {
+  if (desktopAPI) { await desktopAPI.invoke('setLocalMatch', { localId, videoId }).catch(() => {}); return; }
+  androidBridge?.setLocalMatch?.(localId, videoId || '');
+}
+
+export function nativeSetAdaptiveBuffering(enabled: boolean): void {
+  try { androidBridge?.setAdaptiveBuffering?.(enabled); } catch { /* desktop uses browser buffering */ }
+}
+
+/** Forward all playback preference toggles to native playback (desktop + Android). */
+export function nativeSetPlaybackPreferences(settings: PlaybackSettings): void {
+  try { androidBridge?.setPlaybackPreferences?.(JSON.stringify(settings)); } catch { /* keep defaults */ }
+}
+
+export async function nativeRemoveMusicFolder(folder: string): Promise<void> {
+  if (desktopAPI) { await desktopAPI.invoke('removeMusicFolder', { folder }).catch(() => {}); return; }
+  androidBridge?.removeMusicFolder?.(folder);
+}
+
+export type SmartCacheStatus = {
+  usedBytes: number;
+  automaticBytes?: number;
+  manualBytes?: number;
+  entries: { id: string; size: number; automatic?: boolean; manual?: boolean }[];
+};
+
+export async function nativeSmartCacheStatus(): Promise<SmartCacheStatus | null> {
+  if (desktopAPI) {
+    try {
+      const data = await desktopAPI.invoke('smartCacheStatus');
+      return { usedBytes: data.usedBytes || 0, automaticBytes: data.usedBytes || 0, entries: data.entries || [] };
+    } catch { return null; }
+  }
+  if (androidBridge?.smartCacheStatus) {
+    try { return JSON.parse(androidBridge.smartCacheStatus()) as SmartCacheStatus; } catch { return null; }
+  }
+  return null;
+}
+
+export async function nativeEnforceSmartCache(limitBytes: number, scores: Record<string, number>, minFreeBytes = 0): Promise<void> {
+  if (desktopAPI) {
+    await desktopAPI.invoke('enforceSmartCache', {
+      limitBytes,
+      scores,
+      settings: { cacheLimitBytes: limitBytes, minFreeBytes },
+    }).catch(() => {});
+    return;
+  }
+  androidBridge?.enforceSmartCache?.(limitBytes, JSON.stringify(scores), minFreeBytes);
+}
+
+export async function nativeClearSmartCache(): Promise<void> {
+  if (desktopAPI) { await desktopAPI.invoke('clearSmartCache').catch(() => {}); return; }
+  androidBridge?.clearSmartCache?.();
 }
 
 export function nativeArtist(channelUrl: string, request: number): void {

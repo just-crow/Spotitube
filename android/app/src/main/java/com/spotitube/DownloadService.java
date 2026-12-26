@@ -33,8 +33,12 @@ public final class DownloadService extends Service {
         } catch (Exception failure) { android.util.Log.w("SpotDownloads", "Queue persistence failed"); }
     }
     public static void command(Context context, String action, String id, String title, String artist, String thumb) {
+        command(context, action, id, title, artist, thumb, false);
+    }
+    public static void command(Context context, String action, String id, String title, String artist, String thumb, boolean automatic) {
         Intent intent = new Intent(context, DownloadService.class).setAction(action)
-            .putExtra("id", id).putExtra("title", title).putExtra("artist", artist).putExtra("thumb", thumb);
+            .putExtra("id", id).putExtra("title", title).putExtra("artist", artist).putExtra("thumb", thumb)
+            .putExtra("automatic", automatic);
         context.startForegroundService(intent);
     }
     @Override public void onCreate() {
@@ -79,7 +83,8 @@ public final class DownloadService extends Service {
                             JSONObject job = old == null ? new JSONObject().put("id", id)
                                 .put("title", intent.getStringExtra("title")).put("author_name", intent.getStringExtra("artist"))
                                 .put("thumbnail_url", intent.getStringExtra("thumb")) : old;
-                            job.put("status", "queued").put("received", 0).put("total", 0);
+                            job.put("status", "queued").put("received", 0).put("total", 0)
+                                .put("automatic", intent.getBooleanExtra("automatic", false));
                             jobs.put(id, job);
                         }
                     } catch (JSONException ignored) {}
@@ -90,8 +95,12 @@ public final class DownloadService extends Service {
         return START_STICKY;
     }
     private synchronized void pump() {
+        // Playback-aware scheduling: while playback is buffering/recovering,
+        // downloads yield to a single stream; background work never competes
+        // with recovery for the connection.
+        int limit = PlaybackService.isPlaybackBuffering() ? 1 : 3;
         for (JSONObject job : jobs.values()) {
-            if (running.size() >= 3) break;
+            if (running.size() >= limit) break;
             String id = job.optString("id");
             if (!"queued".equals(job.optString("status")) || running.contains(id)) continue;
             running.add(id); canceled.remove(id);
@@ -137,7 +146,7 @@ public final class DownloadService extends Service {
             Files.move(temp.toPath(), OfflineStore.target(this, id).toPath(), StandardCopyOption.REPLACE_EXISTING);
             JSONObject job;
             synchronized (this) { job = jobs.get(id); }
-            OfflineStore.put(this, id, job.optString("title"), job.optString("author_name"), job.optString("thumbnail_url"));
+            OfflineStore.put(this, id, job.optString("title"), job.optString("author_name"), job.optString("thumbnail_url"), job.optBoolean("automatic"));
             update(id, "completed", received, received);
         } catch (Exception failure) {
             temp.delete();

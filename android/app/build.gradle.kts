@@ -13,8 +13,8 @@ android { compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetC
         applicationId = "com.spotitube"
         minSdk = 24
         targetSdk = 35
-        versionCode = 47
-        versionName = "0.47"
+        versionCode = 48
+        versionName = "0.48"
     }
 }
 dependencies {
@@ -31,6 +31,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0")
     implementation("androidx.profileinstaller:profileinstaller:1.4.0")
     implementation("androidx.collection:collection-jvm:1.5.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.exifinterface:exifinterface:1.4.1")
     implementation("androidx.core:core:1.17.0")
     implementation("androidx.annotation:annotation-experimental:1.4.1")

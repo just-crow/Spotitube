@@ -75,6 +75,50 @@ test('advancing reuses the prepared audio element without another resolution', a
   bridge.control('pause');
 });
 
+test('manual next promotes an in-flight preload instead of resolving again', async () => {
+  let resolutions = 0;
+  const pending = new Map();
+  const bridge = createDesktopBridge({ invoke: async (method, args) => {
+    if (method === 'bootstrap') return { version: 'test', jobs: [] };
+    if (method !== 'resolve') return true;
+    resolutions++;
+    return new Promise(resolve => pending.set(args.id + ':' + args.purpose, resolve));
+  }, onDownloads() {} });
+  bridge.playQueue(JSON.stringify([item('first'), item('second', 'bbbbbbbbbbb')]), 0, 0);
+  await tick();
+  pending.get('aaaaaaaaaaa:playback')({ url: 'https://example.invalid/aaaaaaaaaaa', format: 'test' });
+  await tick(); await tick();
+  // Preload for the second song is now in flight; press Next before it lands.
+  assert.ok(pending.has('bbbbbbbbbbb:preload'));
+  const before = resolutions;
+  bridge.control('next');
+  await tick();
+  pending.get('bbbbbbbbbbb:preload')({ url: 'https://example.invalid/bbbbbbbbbbb', format: 'test' });
+  await tick(); await tick();
+  assert.equal(resolutions, before, 'no second resolution for the promoted preload');
+  const state = JSON.parse(bridge.state());
+  assert.equal(state.key, 'second');
+  assert.equal(state.playing, true);
+  assert.equal(instances.at(-2).src, 'https://example.invalid/bbbbbbbbbbb');
+  bridge.control('pause');
+});
+
+test('adaptive preparation preference gates speculative preloads', async () => {
+  let preloads = 0, playback = 0;
+  const bridge = createDesktopBridge({ invoke: async (method, args) => {
+    if (method === 'bootstrap') return { version: 'test', jobs: [] };
+    if (method !== 'resolve') return true;
+    if (args.purpose === 'preload') preloads++; else playback++;
+    return { url: 'https://example.invalid/' + args.id, format: 'test' };
+  }, onDownloads() {} });
+  bridge.setPlaybackPreferences(JSON.stringify({ adaptivePreparation: false }));
+  bridge.playQueue(JSON.stringify([item('first'), item('second', 'bbbbbbbbbbb')]), 0, 0);
+  await tick(); await tick();
+  assert.equal(playback, 1);
+  assert.equal(preloads, 0);
+  bridge.control('pause');
+});
+
 test('playback rate, equalizer and crossfade controls apply without breaking playback', async () => {
   const bridge = createDesktopBridge(api(async ({ id }) => ({ url: 'https://example.invalid/' + id, format: 'test' })));
   bridge.playQueue(JSON.stringify([item('first'), item('second', 'bbbbbbbbbbb')]), 0, 0);

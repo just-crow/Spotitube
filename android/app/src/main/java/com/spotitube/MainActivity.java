@@ -40,6 +40,28 @@ public final class MainActivity extends Activity {
     private volatile boolean notificationRequested;
     private volatile long startPositionMs = 0;
     private int resolveGeneration = 0;
+    private volatile long resolveStartedAt = 0;
+    private volatile long lastPrepareMs = 0;
+    private String cachedSourceKey = "";
+    private String cachedSource = "online";
+    private String currentSource() {
+        String key;
+        synchronized (queueLock) {
+            if (currentQueueIndex < 0 || currentQueueIndex >= queueMeta.size()) return "online";
+            key = queueMeta.get(currentQueueIndex).key;
+        }
+        if (key.equals(cachedSourceKey)) return cachedSource;
+        String id;
+        synchronized (queueLock) { id = queueMeta.get(currentQueueIndex).id; }
+        String source = "online";
+        try {
+            if (LocalMusicStore.uriForVideo(this, id) != null) source = "local";
+            else if (OfflineStore.fileFor(this, id) != null) source = "offline";
+        } catch (Exception ignored) {}
+        cachedSourceKey = key;
+        cachedSource = source;
+        return source;
+    }
     private final java.util.Set<String> retryIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private boolean retryInFlight;
     private final ExecutorService queuePool = Executors.newFixedThreadPool(6);
@@ -121,6 +143,12 @@ public final class MainActivity extends Activity {
                 state.put("loading", resolving || (controller != null && controller.getPlaybackState() == Player.STATE_BUFFERING));
                 state.put("buffered", controller == null ? 0 : controller.getBufferedPosition() / 1000.0);
                 state.put("preparing", resolving);
+                state.put("transferBps", PlaybackService.estimatedBps());
+                state.put("interruptions", PlaybackService.bufferInterruptions());
+                state.put("prepareMs", lastPrepareMs);
+                state.put("nextStatus", resolving ? "preparing" : (controller != null && controller.hasNextMediaItem()) ? "prepared" : "idle");
+                state.put("source", currentSource());
+                if (!PlaybackService.formatLabel().isEmpty()) state.put("format", PlaybackService.formatLabel());
                 synchronized (queueLock) {
                     state.put("index", currentQueueIndex);
                     state.put("count", queueMeta.size());
@@ -235,7 +263,13 @@ public final class MainActivity extends Activity {
                         }
                     }
                     @Override public void onPlaybackStateChanged(int state) {
-                        if (state == Player.STATE_READY) error = "";
+                        if (state == Player.STATE_READY) {
+                            error = "";
+                            if (resolveStartedAt > 0) {
+                                lastPrepareMs = android.os.SystemClock.elapsedRealtime() - resolveStartedAt;
+                                resolveStartedAt = 0;
+                            }
+                        }
                     }
                     @Override public void onMediaItemTransition(MediaItem item, int reason) {
                         if (item == null) return;
@@ -320,8 +354,10 @@ public final class MainActivity extends Activity {
         queuePool.execute(() -> {
             MediaItem media = null;
             try {
-                File offline = OfflineStore.fileFor(this, id);
-                if (offline != null) media = buildMediaItem(key, offline.toURI().toString(), title, artist);
+                String localUri = LocalMusicStore.uriForVideo(this, id);
+                File offline = LocalMusicStore.uriForVideo(this, id) == null ? OfflineStore.fileFor(this, id) : null;
+                if (localUri != null) media = buildMediaItem(key, localUri, title, artist);
+                else if (offline != null) media = buildMediaItem(key, offline.toURI().toString(), title, artist);
                 else media = buildMediaItem(key, NewPipeAudioResolver.resolve(id), title, artist);
             } catch (Exception failure) {
                 android.util.Log.w("SpotQueue", "Retry failed for " + id, failure);
@@ -441,6 +477,7 @@ public final class MainActivity extends Activity {
                 }
                 startPositionMs = Math.max(0, startPositionMsParam);
                 resolving = true;
+                resolveStartedAt = android.os.SystemClock.elapsedRealtime();
                 wantsPlayback = true;
                 error = "";
                 controller.stop();
@@ -721,6 +758,96 @@ public final class MainActivity extends Activity {
             try { return OfflineStore.list(MainActivity.this); }
             catch (Exception failure) { return "[]"; }
         }
+
+        /** Local music (plan §5): SAF folder grant + indexed catalog snapshot. */
+        @JavascriptInterface public void pickMusicFolder() {
+            runOnUiThread(() -> {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                try { startActivityForResult(intent, MUSIC_FOLDER_REQUEST); } catch (Exception ignored) {}
+            });
+        }
+        @JavascriptInterface public String localMusic() { return LocalMusicStore.snapshotJson(MainActivity.this); }
+        @JavascriptInterface public void scanLocalMusic() {
+            queuePool.execute(() -> {
+                LocalMusicStore.scan(MainActivity.this);
+                notifyLocalMusicChanged();
+            });
+        }
+        @JavascriptInterface public void removeMusicFolder(String folderUri) {
+            if (folderUri == null) return;
+            LocalMusicStore.removeFolder(MainActivity.this, folderUri);
+            queuePool.execute(() -> {
+                LocalMusicStore.scan(MainActivity.this);
+                notifyLocalMusicChanged();
+            });
+        }
+        @JavascriptInterface public void setLocalMatch(String localId, String videoId) {
+            if (localId == null || !localId.matches("[A-Za-z0-9_-]{11}")) return;
+            if (videoId != null && !videoId.isEmpty() && !videoId.matches("[A-Za-z0-9_-]{11}")) return;
+            LocalMusicStore.setMatch(MainActivity.this, localId, videoId == null || videoId.isEmpty() ? null : videoId);
+        }
+        @JavascriptInterface public void setAdaptiveBuffering(boolean enabled) {
+            PlaybackService.setAdaptiveEnabled(enabled);
+        }
+        /** Playback preferences from Settings: adaptive buffering/preparation, mobile data, battery saver, prefer local. */
+        @JavascriptInterface public void setPlaybackPreferences(String json) {
+            try {
+                JSONObject prefs = new JSONObject(json);
+                PlaybackService.setPlaybackPreferences(
+                    prefs.optBoolean("adaptiveBuffering", true),
+                    prefs.optBoolean("adaptivePreparation", true),
+                    prefs.optBoolean("reduceMobileData", true),
+                    prefs.optBoolean("batterySaverAware", true),
+                    prefs.optBoolean("preferLocal", true));
+            } catch (Exception ignored) {}
+        }
+        /**
+         * Automatic Smart Cache request. The plan restricts automatic caching to
+         * authorized/personal sources and forbids caching YouTube streams; local
+         * recordings play in place from their folder without duplication, so
+         * there is currently no eligible remote source. Kept as a no-op instead
+         * of downloading streams automatically.
+         */
+        @JavascriptInterface public void cacheAudio(String id, String title, String artist, String thumb) { }
+        @JavascriptInterface public String smartCacheStatus() { return OfflineStore.smartCacheStatus(MainActivity.this); }
+        @JavascriptInterface public String enforceSmartCache(long limitBytes, String scoresJson, long minFreeBytes) {
+            java.util.Map<String, Double> scores = new java.util.HashMap<>();
+            try {
+                JSONObject parsed = new JSONObject(scoresJson);
+                for (java.util.Iterator<String> keys = parsed.keys(); keys.hasNext();) {
+                    String id = keys.next();
+                    scores.put(id, parsed.optDouble(id, 0));
+                }
+            } catch (Exception ignored) {}
+            OfflineStore.enforceSmartCache(MainActivity.this, Math.max(0, limitBytes), Math.max(0, minFreeBytes), scores);
+            return OfflineStore.smartCacheStatus(MainActivity.this);
+        }
+        @JavascriptInterface public int clearSmartCache() { return OfflineStore.clearAutomatic(MainActivity.this); }
+    }
+
+    private static final int MUSIC_FOLDER_REQUEST = 91;
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != MUSIC_FOLDER_REQUEST || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        android.net.Uri uri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) { android.util.Log.w("SpotLocal", "Persistable permission unavailable for music folder"); }
+        LocalMusicStore.addFolder(this, uri.toString());
+        queuePool.execute(() -> {
+            LocalMusicStore.scan(this);
+            notifyLocalMusicChanged();
+        });
+    }
+
+    private void notifyLocalMusicChanged() {
+        runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            web.evaluateJavascript("window.dispatchEvent(new Event('spotitube-local-music'))", null);
+        });
     }
 
     private void copyFile(File source, File target) throws java.io.IOException {

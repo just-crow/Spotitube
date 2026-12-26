@@ -116,11 +116,45 @@ export class Catalog {
     if (refresh) this.streams.delete(id);
     const cached = this.streams.get(id);
     if (cached && cached.until > Date.now()) return cached;
-    // Concurrent callers share one extraction, even when one of them asked for
-    // a refresh: both want the same brand-new address.
-    if (!signal && this.pending.has(id)) return this.pending.get(id);
+    // Concurrent callers share one extraction, even with different abort
+    // signals: the extraction runs on an internal controller and is only
+    // aborted when its last waiter detaches. A preload therefore survives
+    // being promoted to playback (and vice versa) with zero duplicate work.
+    let entry = this.pending.get(id);
+    if (!entry) {
+      const controller = new AbortController();
+      entry = { controller, waiters: 0, promise: null };
+      entry.promise = this.extractStream(id, controller.signal).finally(() => {
+        if (this.pending.get(id) === entry) this.pending.delete(id);
+      });
+      entry.promise.catch(() => {});
+      this.pending.set(id, entry);
+    }
+    entry.waiters++;
+    if (!signal) return entry.promise;
+    if (signal.aborted) {
+      entry.waiters--;
+      if (entry.waiters <= 0) entry.controller.abort();
+      throw Object.assign(new Error('Canceled'), { name: 'AbortError' });
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        entry.waiters--;
+        if (entry.waiters <= 0) entry.controller.abort();
+        reject(Object.assign(new Error('Canceled'), { name: 'AbortError' }));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+  async extractStream(id, signal) {
     const started = Date.now();
+    let extractedAt = started;
     const promise = this.run(['--socket-timeout', '8', '--retries', '0', '--no-playlist', '-f', 'bestaudio[protocol=https]/bestaudio', '--dump-single-json', '--', `https://www.youtube.com/watch?v=${id}`], { signal, timeout: 20000 }).then(async data => {
+      extractedAt = Date.now();
       const url = new URL(data.url);
       if (url.protocol !== 'https:' || !(url.hostname.endsWith('.googlevideo.com'))) throw new Error('No supported audio stream is available.');
       // A freshly generated URL is unusable for a moment (403). Probe in a
@@ -159,13 +193,13 @@ export class Catalog {
         Date.now() + 5 * 60000,
         Math.min(expiresAt ? expiresAt - 10 * 60000 : Infinity, Date.now() + 5 * 3600000),
       );
-      const stream = { url: url.href, headers: data.http_headers || {}, format: `${data.acodec || 'audio'} · ${Math.round(data.abr || 0)} kbps`, until, prepareMs: Date.now() - started };
-      this.streams.set(id, stream);
-      this.save();
-      return stream;
+    const readyAt = Date.now();
+    const stream = { url: url.href, headers: data.http_headers || {}, format: `${data.acodec || 'audio'} · ${Math.round(data.abr || 0)} kbps`, until, prepareMs: readyAt - started, extractMs: extractedAt - started, activationMs: readyAt - extractedAt };
+    this.streams.set(id, stream);
+    this.save();
+    return stream;
     });
-    if (!signal) this.pending.set(id, promise);
-    try { return await promise; } finally { if (this.pending.get(id) === promise) this.pending.delete(id); }
+    return promise;
   }
   close() { for (const child of this.children) child.kill(); }
 }

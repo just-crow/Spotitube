@@ -50,17 +50,104 @@ final class OfflineStore {
     }
 
     static synchronized void put(Context context, String id, String title, String artist, String thumb) {
+        put(context, id, title, artist, thumb, false);
+    }
+
+    static synchronized void put(Context context, String id, String title, String artist, String thumb, boolean automatic) {
         try {
             File file = target(context, id);
             JSONObject index = index(context);
+            JSONObject existing = index.optJSONObject(id);
+            boolean isAutomatic = automatic && (existing == null || existing.optBoolean("automatic"));
             index.put(id, new JSONObject()
                 .put("title", title)
                 .put("artist", artist)
                 .put("thumb", thumb)
                 .put("size", file.length())
+                .put("automatic", isAutomatic)
                 .put("at", System.currentTimeMillis()));
             store(context, index);
         } catch (Exception ignored) {}
+    }
+
+    /**
+     * Smart Cache eviction (plan §4): delete only automatic copies, lowest
+     * retention score first, until the automatic allowance and the free-space
+     * floor both hold. Manual downloads (automatic=false) are never removed.
+     */
+    static synchronized java.util.List<String> enforceSmartCache(Context context, long limitBytes, long minFreeBytes, java.util.Map<String, Double> scores) {
+        java.util.List<String> evicted = new java.util.ArrayList<>();
+        try {
+            JSONObject index = index(context);
+            long automaticBytes = 0;
+            long freeBytes = dir(context).getUsableSpace();
+            java.util.List<String> automaticIds = new java.util.ArrayList<>();
+            for (java.util.Iterator<String> keys = index.keys(); keys.hasNext();) {
+                String id = keys.next();
+                JSONObject entry = index.optJSONObject(id);
+                if (entry == null || !entry.optBoolean("automatic")) continue;
+                File file = fileFor(context, id);
+                if (file == null) continue;
+                automaticBytes += file.length();
+                automaticIds.add(id);
+            }
+            automaticIds.sort((a, b) -> Double.compare(
+                scores == null ? 0 : scores.getOrDefault(a, 0.0),
+                scores == null ? 0 : scores.getOrDefault(b, 0.0)));
+            for (String id : automaticIds) {
+                if (automaticBytes <= limitBytes && freeBytes >= Math.max(0, minFreeBytes)) break;
+                File file = fileFor(context, id);
+                long size = file == null ? 0 : file.length();
+                if (remove(context, id)) {
+                    automaticBytes -= size;
+                    freeBytes += size;
+                    evicted.add(id);
+                }
+            }
+        } catch (Exception ignored) {}
+        return evicted;
+    }
+
+    static synchronized int clearAutomatic(Context context) {
+        int removed = 0;
+        try {
+            JSONObject index = index(context);
+            java.util.List<String> ids = new java.util.ArrayList<>();
+            for (java.util.Iterator<String> keys = index.keys(); keys.hasNext();) {
+                String id = keys.next();
+                JSONObject entry = index.optJSONObject(id);
+                if (entry != null && entry.optBoolean("automatic")) ids.add(id);
+            }
+            for (String id : ids) if (remove(context, id)) removed++;
+        } catch (Exception ignored) {}
+        return removed;
+    }
+
+    /** {usedBytes, automaticBytes, manualBytes, entries:[{id,size,automatic}]} for the JS bridge. */
+    static synchronized String smartCacheStatus(Context context) {
+        long automaticBytes = 0, manualBytes = 0;
+        org.json.JSONArray entries = new org.json.JSONArray();
+        try {
+            JSONObject index = index(context);
+            for (java.util.Iterator<String> keys = index.keys(); keys.hasNext();) {
+                String id = keys.next();
+                File file = fileFor(context, id);
+                if (file == null) continue;
+                boolean automatic = index.optJSONObject(id).optBoolean("automatic");
+                if (automatic) automaticBytes += file.length(); else manualBytes += file.length();
+                entries.put(new JSONObject().put("id", id).put("size", file.length()).put("automatic", automatic).put("manual", !automatic));
+            }
+        } catch (Exception ignored) {}
+        try {
+            return new JSONObject()
+                .put("usedBytes", automaticBytes + manualBytes)
+                .put("automaticBytes", automaticBytes)
+                .put("manualBytes", manualBytes)
+                .put("entries", entries)
+                .toString();
+        } catch (Exception ignored) {
+            return "{}";
+        }
     }
 
     static synchronized boolean remove(Context context, String id) {
@@ -89,6 +176,7 @@ final class OfflineStore {
                     .put("author_name", entry.optString("artist"))
                     .put("thumbnail_url", entry.optString("thumb"))
                     .put("size", file.length())
+                    .put("automatic", entry.optBoolean("automatic"))
                     .put("at", entry.optLong("at")));
             }
             store(context, index);

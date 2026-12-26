@@ -65,6 +65,13 @@ import {allowed,artistKey,artist,rank,recording,smartQueue,type Pick as Suggesti
 import {discover} from './lib/recommendations/providers';
 import {DiscoveryShelves,DiscoverySettings} from './components/Discovery';
 import {nativeUpcoming} from './lib/platform';
+import { nativeLocalMusic, nativePickMusicFolders, nativeScanLocalMusic, nativeSetLocalMatch, nativeSetAdaptiveBuffering, nativeSetPlaybackPreferences, nativeRemoveMusicFolder, nativeSmartCacheStatus, nativeEnforceSmartCache, nativeClearSmartCache, type LocalMusicState, type SmartCacheStatus } from './lib/platform';
+import { loadPlaybackSettings, savePlaybackSettings, type PlaybackSettings } from './lib/playback/playback-settings';
+import { loadStorageSettings, saveStorageSettings, formatBytes, GB, type StorageSettings } from './lib/local-music/storage-settings';
+import { suggestMatches } from './lib/local-music/matching';
+import { buildOfflineMix } from './lib/local-music/offline-mix';
+import { retentionScore } from './lib/local-music/cache-policy';
+import type { NativeState } from './types';
 
 export default function App({account,recoveryLink}:{account:string;recoveryLink:boolean}) {
   const taste=useTaste(account);
@@ -302,6 +309,28 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
   const [nativeReady, setNativeReady] = useState(false);
   const [playerError, setPlayerError] = useState('');
   const [buffered, setBuffered] = useState(0);
+  const [nativeDiag, setNativeDiag] = useState<NativeState | null>(null);
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === 'undefined' ? true : navigator.onLine);
+  useEffect(() => {
+    const on = () => setIsOnline(true), off = () => setIsOnline(false);
+    window.addEventListener('online', on); window.addEventListener('offline', off);
+    return () => { window.removeEventListener('online', on); window.removeEventListener('offline', off); };
+  }, []);
+  const [playbackSettings, setPlaybackSettings] = useState<PlaybackSettings>(loadPlaybackSettings);
+  const playbackSettingsRef = useRef(playbackSettings);
+  playbackSettingsRef.current = playbackSettings;
+  useEffect(() => { savePlaybackSettings(playbackSettings); nativeSetAdaptiveBuffering(playbackSettings.adaptiveBuffering); nativeSetPlaybackPreferences(playbackSettings); }, [playbackSettings]);
+  const [storageSettings, setStorageSettings] = useState<StorageSettings>(loadStorageSettings);
+  useEffect(() => { saveStorageSettings(storageSettings); }, [storageSettings]);
+  const [localMusic, setLocalMusic] = useState<LocalMusicState | null>(null);
+  const [smartCache, setSmartCache] = useState<SmartCacheStatus | null>(null);
+  const [rejectedLocalMatches, setRejectedLocalMatches] = useState<Record<string, string>>(() => read('spotitube-local-rejected-v1', {}));
+  useEffect(() => { write('spotitube-local-rejected-v1', rejectedLocalMatches); }, [rejectedLocalMatches]);
+  const refreshLocalMusic = async () => { const state = await nativeLocalMusic(); if (state) setLocalMusic(state); };
+  const refreshSmartCache = async () => { const status = await nativeSmartCacheStatus(); if (status) setSmartCache(status); };
+  useEffect(() => { if (isNative) { void refreshLocalMusic(); void refreshSmartCache(); } }, []);
+  // Native scanners/watchers announce index changes; keep the Local music card current.
+  useEffect(() => onNativeEvent('spotitube-local-music', () => { void refreshLocalMusic(); }), []);
   const [diagnosticLog, setDiagnosticLog] = useState<string[]>([]);
   const [copyStatus, setCopyStatus] = useState('');
   useEffect(() => {
@@ -474,6 +503,76 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
   }, [playlists]);
 
   const selectedList = playlists.find((playlist) => playlist.id === selectedListId);
+
+  /* ---------- local music matching + Offline Mix (plan §6/§8) ---------- */
+  const libraryVideoById = new Map<string, Video>();
+  for (const v of [...videos, ...recentVideos]) libraryVideoById.set(v.id, v);
+  for (const item of offlineItems) if (!libraryVideoById.has(item.id)) libraryVideoById.set(item.id, { id: item.id, title: item.title, author_name: item.author_name, thumbnail_url: item.thumbnail_url });
+  const localMatchSuggestions = (localMusic?.recordings || []).map((rec) => {
+    const matchedVideoId = localMusic?.matches?.[rec.id];
+    const rejected = rejectedLocalMatches[rec.id];
+    const suggestions = matchedVideoId || rejected ? [] : suggestMatches(
+      { id: rec.id, path: rec.path || rec.uri || rec.id, title: rec.title, artist: rec.artist || '', durationSec: rec.durationSec },
+      [...libraryVideoById.values()].filter((v) => v.id !== rec.id).map((v) => ({ ...v, artist: v.author_name })),
+      1,
+    );
+    return { rec: { ...rec, artist: rec.artist || '' }, matchedVideoId, matchedVideo: matchedVideoId ? libraryVideoById.get(matchedVideoId) : undefined, suggestion: suggestions[0] };
+  });
+  // Auto-associate at >=90% confidence; lower confidence stays a suggestion.
+  useEffect(() => {
+    if (!localMusic) return;
+    for (const row of localMatchSuggestions) {
+      if (!row.matchedVideoId && row.suggestion?.result.decision === 'auto') {
+        void nativeSetLocalMatch(row.rec.id, row.suggestion.video.id).then(refreshLocalMusic);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localMusic?.matches, libraryVideoById.size]);
+  const offlineMixVideos: Video[] = (() => {
+    const byId = new Map<string, Video>();
+    for (const item of offlineItems) byId.set(item.id, { id: item.id, title: item.title, author_name: item.author_name, thumbnail_url: item.thumbnail_url });
+    for (const [videoId, localId] of Object.entries(localMusic?.matches || {})) {
+      const video = libraryVideoById.get(videoId);
+      if (video && !byId.has(localId)) byId.set(localId, video);
+    }
+    for (const rec of localMusic?.recordings || []) {
+      if (!byId.has(rec.id)) byId.set(rec.id, { id: rec.id, title: rec.title, author_name: rec.artist || '', thumbnail_url: '', duration: rec.durationSec });
+    }
+    const ids = buildOfflineMix([...byId.keys()].map((id) => ({
+      id,
+      available: true,
+      recentlyPlayed: recentVideos.some((v) => v.id === id) || history.includes(id),
+      stats: (() => {
+        const track = taste.profile.tracks[id];
+        return {
+          plays: track?.plays, seconds: track?.seconds, skips: track?.skips,
+          lastPlayedAt: track?.last,
+          liked: likes.includes(id),
+          inPlaylist: playlists.some((p) => p.ids.includes(id)),
+        };
+      })(),
+    })), 30);
+    const seenVideos = new Set<string>();
+    return ids.map((id) => byId.get(id)).filter((v): v is Video => {
+      if (!v || seenVideos.has(v.id)) return false;
+      seenVideos.add(v.id);
+      return true;
+    });
+  })();
+  // Smart Cache allowance enforcement (automatic copies only; manual downloads protected).
+  useEffect(() => {
+    if (!isNative || !storageSettings.autoCleanup) return;
+    const scores: Record<string, number> = {};
+    for (const entry of smartCache?.entries || []) {
+      const track = taste.profile.tracks[entry.id];
+      scores[entry.id] = retentionScore({
+        plays: track?.plays, seconds: track?.seconds, skips: track?.skips, lastPlayedAt: track?.last,
+        liked: likes.includes(entry.id), inPlaylist: playlists.some((p) => p.ids.includes(entry.id)),
+      });
+    }
+    if (Object.keys(scores).length) void nativeEnforceSmartCache(storageSettings.cacheLimitBytes, scores, storageSettings.minFreeBytes).then(refreshSmartCache);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storageSettings.cacheLimitBytes, storageSettings.autoCleanup, smartCache?.entries.length]);
   const playlistContext = useRef<string | undefined>(undefined);
   const [resumeLists, setResumeLists] = useState<Record<string, { videoId: string; seconds: number }>>(
     () => read('spotitube-playlist-resume', {}),
@@ -693,7 +792,8 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
           remember(merged.history);
           setRecentVideos(merged.recent);
           setPlaylists(merged.playlists);
-          const stamp = await pushState(syncSession.user.id, merged);
+          if (remote.playbackPrefs) setPlaybackSettings((s) => ({ ...s, ...remote.playbackPrefs }));
+          const stamp = await pushState(syncSession.user.id, { ...merged, playbackPrefs: remote.playbackPrefs ?? playbackSettingsRef.current });
           if (!cancelled) rememberStamp(stamp);
           setSyncStatus('Synced');
           if (merged.resume) setResume(merged.resume);
@@ -702,6 +802,7 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
           const stamp = await pushState(syncSession.user.id, {
             ...libraryRef.current,
             resume: resumeRef.current,
+            playbackPrefs: playbackSettingsRef.current,
           });
           if (!cancelled) rememberStamp(stamp);
           setSyncStatus('Synced');
@@ -722,6 +823,7 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
       const stamp = await pushState(session.user.id, {
         ...libraryRef.current,
         resume: resumeRef.current,
+        playbackPrefs: playbackSettingsRef.current,
       });
       rememberStamp(stamp);
       setSyncStatus('Synced');
@@ -739,7 +841,7 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
       if (pushTimer.current) clearTimeout(pushTimer.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [likes, history, recentVideos, playlists, syncSession]);
+  }, [likes, history, recentVideos, playlists, syncSession, playbackSettings]);
 
   // Keep the remote "resume position" fresh while listening.
   useEffect(() => {
@@ -1059,6 +1161,7 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
         setDuration(state.duration || 0);
         setEditableQueue(Boolean(state.editableQueue));
         setBuffered(state.buffered ?? 0);
+        setNativeDiag(state);
         setPlayerError(state.error || (state.preparing ? 'Preparing song…' : state.loading
           ? (navigator.onLine ? 'Buffering…' : 'Waiting for internet…') : ''));
         // Native players end their own queue; autoplay continues with radio.
@@ -2253,6 +2356,22 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
                 <p>Pick up where you left off or find something new.</p>
               </header>
 
+              {!isOnline && offlineMixVideos.length > 0 && (
+                <section className="shelf offline-mix" aria-label="Offline Mix">
+                  <div className="shelf-head"><h2>Offline Mix</h2><button type="button" className="text-link" onClick={() => playEntries(offlineMixVideos.map((v) => entry(v)), 0)}>Play all</button></div>
+                  <p className="settings-empty">You are offline — here is music available on this device.</p>
+                  <div className="shelf-grid">
+                    {offlineMixVideos.slice(0, 8).map((item) => (
+                      <button type="button" key={item.id} className="media-card" onClick={() => playEntries(offlineMixVideos.map((v) => entry(v)), offlineMixVideos.indexOf(item))}>
+                        <Cover src={item.thumbnail_url} className="media-art" />
+                        <strong>{item.title}</strong><small>{item.author_name}</small>
+                        <span className="card-play"><Icon name="play" size={18} /></span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               <button type="button" className="wrapped-hero" onClick={openWrapped}>
                 <span className="wrapped-hero-orb" aria-hidden="true"><i /><i /><i /></span>
                 <span className="wrapped-hero-copy">
@@ -3090,7 +3209,84 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
                   <select aria-label="Playback speed" value={speed} onChange={(event) => setSpeed(+event.target.value)}>
                     {[0.75, 1, 1.25, 1.5, 2].map((value) => <option key={value} value={value}>{value}×</option>)}
                   </select></label>
+                <div className="setting-row"><span>Audio quality<small>Highest available is always preserved.</small></span><strong>Highest</strong></div>
+                <label className="setting-row"><span>Adaptive buffering<small>Adjust startup and recovery buffering to your connection.</small></span>
+                  <input type="checkbox" checked={playbackSettings.adaptiveBuffering} onChange={(event) => setPlaybackSettings((s) => ({ ...s, adaptiveBuffering: event.target.checked }))} /></label>
+                <label className="setting-row"><span>Adaptive preparation<small>Prepare the next song without disturbing current playback.</small></span>
+                  <input type="checkbox" checked={playbackSettings.adaptivePreparation} onChange={(event) => setPlaybackSettings((s) => ({ ...s, adaptivePreparation: event.target.checked }))} /></label>
+                <label className="setting-row"><span>Reduce mobile data usage<small>Limit speculative network activity on mobile data.</small></span>
+                  <input type="checkbox" checked={playbackSettings.reduceMobileData} onChange={(event) => setPlaybackSettings((s) => ({ ...s, reduceMobileData: event.target.checked }))} /></label>
+                <label className="setting-row"><span>Battery saver awareness<small>Reduce background preparation in battery saver mode.</small></span>
+                  <input type="checkbox" checked={playbackSettings.batterySaverAware} onChange={(event) => setPlaybackSettings((s) => ({ ...s, batterySaverAware: event.target.checked }))} /></label>
+                <label className="setting-row"><span>Prefer local recordings<small>Play matched files from your music folders first.</small></span>
+                  <input type="checkbox" checked={playbackSettings.preferLocal} onChange={(event) => setPlaybackSettings((s) => ({ ...s, preferLocal: event.target.checked }))} /></label>
               </section>
+
+              {isNative && (
+                <section className="settings-card">
+                  <h2>Storage</h2>
+                  <label className="setting-row"><span>Smart Cache<small>Automatically keep eligible recordings within your allowance. Manual downloads are always protected.</small></span>
+                    <input type="checkbox" checked={storageSettings.smartCacheEnabled} onChange={(event) => setStorageSettings((s) => ({ ...s, smartCacheEnabled: event.target.checked }))} /></label>
+                  <div className="setting-row"><span>Cache use<small>{formatBytes(smartCache?.automaticBytes ?? 0)} of {formatBytes(storageSettings.cacheLimitBytes)} automatic · {formatBytes(smartCache?.manualBytes ?? offlineItems.reduce((sum, i) => sum + i.size, 0))} manual downloads</small></span></div>
+                  <div role="progressbar" aria-label="Smart Cache use" aria-valuemin={0} aria-valuemax={storageSettings.cacheLimitBytes} aria-valuenow={Math.min(smartCache?.automaticBytes ?? 0, storageSettings.cacheLimitBytes)} style={{ height: 8, borderRadius: 4, background: 'var(--divider, #333)', overflow: 'hidden' }}>
+                    <div style={{ width: `${Math.min(100, ((smartCache?.automaticBytes ?? 0) / Math.max(1, storageSettings.cacheLimitBytes)) * 100)}%`, height: '100%', background: 'var(--accent, #1db954)' }} />
+                  </div>
+                  <label className="setting-row"><span>Cache limit</span>
+                    <select aria-label="Cache limit" value={storageSettings.cacheLimitBytes} onChange={(event) => setStorageSettings((s) => ({ ...s, cacheLimitBytes: +event.target.value }))}>
+                      {[1, 2, 5, 10, 20].map((gb) => <option key={gb} value={gb * GB}>{gb} GB</option>)}
+                    </select></label>
+                  <label className="setting-row"><span>Wi-Fi only<small>Automatic caching only over Wi-Fi; background work pauses on mobile data.</small></span>
+                    <input type="checkbox" checked={storageSettings.wifiOnly} onChange={(event) => setStorageSettings((s) => ({ ...s, wifiOnly: event.target.checked }))} /></label>
+                  <label className="setting-row"><span>Automatic cleanup<small>Remove lowest-priority automatic copies when the allowance is exceeded.</small></span>
+                    <input type="checkbox" checked={storageSettings.autoCleanup} onChange={(event) => setStorageSettings((s) => ({ ...s, autoCleanup: event.target.checked }))} /></label>
+                  <label className="setting-row"><span>Protect manual downloads<small>Manual downloads are never removed by Smart Cache.</small></span>
+                    <input type="checkbox" checked={storageSettings.protectManualDownloads} onChange={(event) => setStorageSettings((s) => ({ ...s, protectManualDownloads: event.target.checked }))} /></label>
+                  <button type="button" className="secondary" onClick={async () => { await nativeClearSmartCache(); await refreshSmartCache(); setActionMessage('Automatic cache cleared'); }}>Clear automatic cache</button>
+                </section>
+              )}
+
+              {isNative && (
+                <section className="settings-card">
+                  <h2>Local music</h2>
+                  {!localMusic?.folders.length && <p className="settings-empty">No folders selected yet. Music stays where it is and plays in place.</p>}
+                  {(localMusic?.folders || []).map((folder) => (
+                    <div className="setting-row" key={folder}>
+                      <span>{folder.split(/[\\/]/).filter(Boolean).pop() || folder}<small>{folder}</small></span>
+                      <button type="button" className="secondary" onClick={async () => { await nativeRemoveMusicFolder(folder); await refreshLocalMusic(); }}>Remove</button>
+                    </div>
+                  ))}
+                  <div className="setting-row"><span>{localMusic ? `${localMusic.recordings.length} recording${localMusic.recordings.length === 1 ? '' : 's'} indexed` : 'Not scanned yet'}</span>
+                    <span>
+                      <button type="button" className="secondary" onClick={async () => { await nativePickMusicFolders(); await refreshLocalMusic(); }}>Choose folder</button>{' '}
+                      <button type="button" className="secondary" onClick={async () => { await nativeScanLocalMusic(); window.setTimeout(() => void refreshLocalMusic(), 1500); }}>Scan for new music</button>
+                    </span></div>
+                  {localMatchSuggestions.slice(0, 20).map(({ rec, matchedVideoId, matchedVideo, suggestion }) => (
+                    <div className="setting-row" key={rec.id}>
+                      <span>{rec.title}<small>{rec.artist || 'Unknown artist'}{rec.durationSec ? ` · ${clock(rec.durationSec)}` : ''} — {matchedVideo ? `Matched to “${matchedVideo.title}”` : suggestion ? `Suggested match: “${suggestion.video.title}” (${suggestion.result.confidence}%)` : 'No match'}</small></span>
+                      <span>
+                        {matchedVideo && <button type="button" className="secondary" onClick={async () => { await nativeSetLocalMatch(rec.id, null); await refreshLocalMusic(); }}>Undo match</button>}
+                        {!matchedVideo && suggestion && <button type="button" className="secondary" onClick={async () => { await nativeSetLocalMatch(rec.id, suggestion.video.id); await refreshLocalMusic(); }}>Use this match</button>}
+                        {!matchedVideo && suggestion && <button type="button" className="secondary" onClick={() => setRejectedLocalMatches((m) => ({ ...m, [rec.id]: suggestion.video.id }))}>Not this</button>}
+                        {matchedVideoId && !matchedVideo && <small>Matched recording not in library yet</small>}
+                      </span>
+                    </div>
+                  ))}
+                  {localMusic && localMusic.recordings.length > 20 && <p className="settings-empty">Showing first 20 recordings. Matches are managed automatically above 90% confidence.</p>}
+                </section>
+              )}
+
+              {isNative && (
+                <section className="settings-card">
+                  <h2>Playback performance</h2>
+                  <div className="setting-row"><span>Current source<small>{nativeDiag?.source || '—'}{nativeDiag?.format ? ` · ${nativeDiag.format}` : ''}</small></span></div>
+                  <div className="setting-row"><span>Preparation time<small>{nativeDiag?.prepareMs ? `${Math.round(nativeDiag.prepareMs)} ms` : '—'}</small></span></div>
+                  <div className="setting-row"><span>Buffered ahead<small>{Math.max(0, Math.floor(buffered - time))} seconds</small></span></div>
+                  <div className="setting-row"><span>Estimated transfer speed<small>{nativeDiag?.transferBps ? `${(nativeDiag.transferBps / 125000).toFixed(1)} Mbps` : '—'}</small></span></div>
+                  <div className="setting-row"><span>Upcoming track<small>{nativeDiag?.nextStatus || 'idle'}</small></span></div>
+                  <div className="setting-row"><span>Buffering interruptions<small>{nativeDiag?.interruptions ?? 0}</small></span></div>
+                  <p className="settings-empty">Diagnostics stay on this device and never include signed stream addresses.</p>
+                </section>
+              )}
 
               {(isDesktop || isAndroidNative) && (
                 <section className="settings-card">
