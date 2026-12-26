@@ -12,8 +12,10 @@ import {
   computeClockOffset,
   expectedPosition,
   decideCorrection,
+  needsChannelReopen,
   nextHostId,
   resumePosition,
+  trackedBeatKey,
 } from '../../src/lib/room-logic.ts';
 
 const entry = (key, byId) => ({ key, video: { id: key, title: key, author_name: '', thumbnail_url: '' }, byId, byName: byId, at: 0 });
@@ -149,6 +151,31 @@ test('resume position clamps the host position inside the track', () => {
   assert.equal(resumePosition(-3, 200), 0);
   assert.equal(resumePosition(125), 125); // unknown duration: no clamp beyond 0
   assert.equal(resumePosition(Number.NaN, 200), 0);
+});
+
+test('host beats only broadcast tracks that belong to the room queue', () => {
+  const queue = [entry('a', 'u1'), entry('b', 'u2')];
+  assert.equal(trackedBeatKey(queue, 'b', null), 'b');
+  assert.equal(trackedBeatKey(queue, null, 'a'), 'a', 'falls back to the tracked room key');
+  // A freshly created room starts empty: the host's solo track is not in the
+  // room queue, so it beats as "nothing loaded" instead of leaking to guests.
+  assert.equal(trackedBeatKey([], 'solo-track', null), null);
+  assert.equal(trackedBeatKey(queue, 'solo-track', 'a'), null, 'an untracked state key wins over the fallback');
+  assert.equal(trackedBeatKey(queue, null, null), null);
+});
+
+test('watchdog reopens dead channels but leaves healthy joins alone', () => {
+  const base = { phase: 'inroom', isHost: false, now: 100000, lastSubscribedAt: 90000, lastBeatAt: 99000 };
+  assert.equal(needsChannelReopen({ ...base, status: 'SUBSCRIBED' }), false, 'healthy channel');
+  assert.equal(needsChannelReopen({ ...base, status: 'CLOSED' }), true, 'server-closed channel never rejoins itself');
+  assert.equal(needsChannelReopen({ ...base, status: 'CHANNEL_ERROR' }), true);
+  assert.equal(needsChannelReopen({ ...base, status: 'TIMED_OUT' }), true, 'timed-out joins must reopen too, not only CLOSED');
+  assert.equal(needsChannelReopen({ ...base, status: 'JOINING' }), false, 'still joining is not dead yet');
+  assert.equal(needsChannelReopen({ ...base, status: 'CLOSED', lastSubscribedAt: 99000 }), false, 'just subscribed — give the socket a moment');
+  assert.equal(needsChannelReopen({ ...base, status: 'SUBSCRIBED', lastBeatAt: 80000 }), true, 'guest hearing no beats is stale');
+  assert.equal(needsChannelReopen({ ...base, status: 'SUBSCRIBED', isHost: true, lastBeatAt: 0 }), false, 'host needs no beats');
+  assert.equal(needsChannelReopen({ ...base, status: 'CLOSED', phase: 'idle' }), false, 'idle never reopens');
+  assert.equal(needsChannelReopen({ ...base, status: 'SUBSCRIBED', phase: 'connecting', lastBeatAt: 0 }), false, 'connecting guest waits for snapshot retries, not a reopen');
 });
 
 test('host succession picks the earliest joiner, not the departed host', () => {

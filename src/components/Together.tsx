@@ -66,7 +66,7 @@ export function Together({
 
         <section className="settings-card room-card">
           <h2>Create a room</h2>
-          <p className="room-copy">You will be the host: play, pause, skip and seek for everyone. Your current queue becomes the room queue.</p>
+          <p className="room-copy">You will be the host: play, pause, skip and seek for everyone. The room starts empty — your current queue stays yours and is not imported; add songs to build the shared queue.</p>
           <button type="button" className="primary" onClick={() => { saveName(); onCreate(displayName); }}>
             <Icon name="people" size={18} /> Create room
           </button>

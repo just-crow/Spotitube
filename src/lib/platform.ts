@@ -32,6 +32,7 @@ type AndroidBridge = {
   editQueue(key: string, direction: number): void;
   cancelDownload(id: string): void;
   retryDownload(id: string): void;
+  setRoomKeepAlive?(active: boolean, code: string): void;
 };
 
 type IosMessage = {
@@ -131,6 +132,17 @@ export function nativeRetryDownload(id: string): void {
 export function nativeEditQueue(key: string, direction: number): void {
   if (androidBridge) return androidBridge.editQueue(key, direction);
   iosBridge?.postMessage({ method: 'editQueue', args: { key, direction } });
+}
+
+/**
+ * Android only: hold a lightweight foreground service while in a room so
+ * minimizing the app doesn't freeze/kill the WebView process (and its
+ * realtime socket) mid-room. No-op on desktop/iOS/web.
+ */
+export function nativeSetRoomKeepAlive(active: boolean, code: string): void {
+  try {
+    androidBridge?.setRoomKeepAlive?.(active, code);
+  } catch { /* keep-alive is best-effort; the JS reconnect paths still apply */ }
 }
 
 export function nativeAppVersion(): string {

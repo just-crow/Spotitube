@@ -14,16 +14,19 @@ import {
   expectedPosition,
   generateRoomCode,
   isValidRoomCode,
+  needsChannelReopen,
   nextHostId,
   normalizeRoomCode,
   resumePosition,
   slotsUsed,
+  trackedBeatKey,
   type Beat,
   type ClockSample,
   type RoomEntry,
   type RoomMemberInfo,
 } from '../lib/room-logic';
-import type { Entry, Video } from '../types';
+import { nativeSetRoomKeepAlive } from '../lib/platform';
+import type { Video } from '../types';
 
 export type RoomPlaybackState = {
   key: string | null;
@@ -35,7 +38,6 @@ export type RoomPlaybackState = {
 
 /** Playback surface the room engine drives; App adapts its native/web players to this. */
 export type RoomAdapter = {
-  getQueue: () => Entry[];
   getState: () => RoomPlaybackState;
   playQueueAt: (entries: RoomEntry[], index: number, positionSec: number, autoplay: boolean) => void;
   applyQueue: (entries: RoomEntry[]) => void;
@@ -126,12 +128,21 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   const lastSubscribedAtRef = useRef(0);
   const lastChannelStatusRef = useRef('');
   const lastResyncAtRef = useRef(0);
-  const restoreJoinRef = useRef(false);
   const sessionCheckedRef = useRef(false);
   const rejoiningHostRef = useRef(false);
   const joinRetryRef = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const joinTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const promotionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Bumped on every open/cleanup so a late async close-then-open cannot
+  // resurrect a superseded or cleaned-up session.
+  const sessionGenerationRef = useRef(0);
+  const reopenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reopenAttemptsRef = useRef(0);
+  const lastReopenAtRef = useRef(0);
+  const pendingReopenRef = useRef(false);
+  const reassertedForRef = useRef<string | null>(null);
+  const resumeGenerationRef = useRef(0);
+  const resurrectionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const setPhaseBoth = (next: Phase) => { phaseRef.current = next; setPhase(next); };
   const setIsHostBoth = (next: boolean) => { isHostRef.current = next; setIsHost(next); };
@@ -168,10 +179,14 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   function currentBeat(): Beat {
     const state = adapterRef.current.getState();
     return {
-      key: state.key ?? currentKeyRef.current,
+      // Only room-queue tracks are broadcast. Before the first room song the
+      // host may still be playing their solo queue locally; that playback is
+      // not part of the room and must not leak to guests as a phantom track.
+      key: trackedBeatKey(queueRef.current, state.key, currentKeyRef.current),
       pos: state.time || 0,
       playing: state.playing,
       hostNow: Date.now(),
+      seq: seqMapRef.current[myId],
     };
   }
 
@@ -211,10 +226,85 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     promotionTimerRef.current = null;
   }
 
+  /** Snapshot of the in-room session for process-death recovery. */
+  function persistSession() {
+    if (phaseRef.current !== 'inroom') return;
+    const saved: PersistedRoom = {
+      code: codeRef.current, myId, name: myNameRef.current, isHost: isHostRef.current, queue: queueRef.current,
+      seq: seqMapRef.current, nextSeq: nextSeqRef.current,
+      currentKey: currentKeyRef.current, hold: personalHoldRef.current,
+    };
+    write(ROOM_SESSION_KEY, saved);
+  }
+
+  /**
+   * Another member wins host arbitration (see resolveCompetingHost): yield
+   * and follow as a guest, resyncing from their snapshot.
+   */
+  function adoptHost(hostId: string, hostName?: string) {
+    if (!isHostRef.current || hostId === myId) return;
+    reassertedForRef.current = null;
+    setIsHostBoth(false);
+    pendingRoleRef.current = 'guest';
+    setHostBoth(hostId, hostName || pendingHostNameRef.current || 'Host');
+    pendingHostRef.current = null;
+    setStatus('Listening together');
+    notice(`${hostNameRef.current || 'Another member'} is hosting now`);
+    // Our queue/beat state is stale relative to the acting host: resync.
+    requestSnapshot();
+    pingNow();
+  }
+
+  /**
+   * Two members both think they host (e.g. the original host foregrounds
+   * after a successor was promoted while it was minimized). Join order
+   * arbitrates so exactly one wins: the earlier joiner reasserts with a
+   * host-claim (guests and the successor then converge on them), the later
+   * joiner yields. Returns true when this device is still the host.
+   */
+  function resolveCompetingHost(otherId: string, otherSeq: number | undefined): boolean {
+    if (!isHostRef.current || otherId === myId) return isHostRef.current;
+    const mySeq = seqMapRef.current[myId];
+    if (otherSeq === undefined || mySeq === undefined || otherSeq < mySeq) {
+      adoptHost(otherId);
+      return false;
+    }
+    if (otherSeq > mySeq && reassertedForRef.current !== otherId) {
+      reassertedForRef.current = otherId;
+      sessionRef.current?.send({ kind: 'host-claim', from: myId, name: myNameRef.current, seq: mySeq });
+      broadcastQueue(queueRef.current);
+      sendBeat(true);
+    }
+    return true;
+  }
+
+  /**
+   * Reopen the channel after a backoff. While hidden, reopening is pointless
+   * (a fresh subscribe just errors again), so defer to the foreground resync.
+   */
+  function scheduleReopen() {
+    if (phaseRef.current === 'idle' || reopenTimerRef.current) return;
+    const attempt = reopenAttemptsRef.current++;
+    const delay = Math.min(15000, 1000 * 2 ** Math.min(attempt, 4));
+    reopenTimerRef.current = setTimeout(() => {
+      reopenTimerRef.current = null;
+      if (phaseRef.current === 'idle') return;
+      if (document.hidden) { pendingReopenRef.current = true; return; }
+      reopenSession();
+    }, delay);
+  }
+
   function cleanupSession(message?: string) {
     clearJoinTimers();
     cancelPromotion();
-    sessionRef.current?.close();
+    if (reopenTimerRef.current) clearTimeout(reopenTimerRef.current);
+    reopenTimerRef.current = null;
+    if (resurrectionTimerRef.current) clearInterval(resurrectionTimerRef.current);
+    resurrectionTimerRef.current = null;
+    pendingReopenRef.current = false;
+    reopenAttemptsRef.current = 0;
+    sessionGenerationRef.current++;
+    void sessionRef.current?.close().catch(() => {});
     sessionRef.current = null;
     subscribedOnceRef.current = false;
     pendingRoleRef.current = null;
@@ -240,6 +330,7 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   }
 
   function claimHost() {
+    reassertedForRef.current = null;
     setHoldBoth(false);
     const mySeq = seqMapRef.current[myId] ?? nextSeqRef.current++;
     seqMapRef.current[myId] = mySeq;
@@ -353,11 +444,14 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     const fresh: RoomEntry[] = videos.slice(0, allowed).map((video) => ({
       key: uuid(), video, byId: from, byName: name, at: Date.now(),
     }));
+    const wasEmpty = queueRef.current.length === 0;
     const next = [...queueRef.current, ...fresh];
     setQueueBoth(next);
     adapter.applyQueue(next);
     broadcastQueue(next);
-    if (!adapter.getState().key && next.length) {
+    if (wasEmpty && next.length) {
+      // The first song in an (empty) room starts playback for everyone —
+      // including the host, whose solo track is not a room track.
       adapter.playQueueAt(next, 0, 0, true);
       suppressUntilRef.current = Date.now() + 2500;
     }
@@ -371,7 +465,8 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
         hostHandleSnapshotRequest(message);
         return;
       case 'snapshot': {
-        if (message.to !== myId || isHostRef.current) return;
+        if (message.to !== myId) return;
+        if (resolveCompetingHost(message.hostId, message.seq[message.hostId])) return;
         clearJoinTimers();
         seqMapRef.current = { ...message.seq };
         nextSeqRef.current = Math.max(1, ...Object.values(message.seq).map((value) => value + 1));
@@ -410,7 +505,7 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
         return;
       }
       case 'queue': {
-        if (isHostRef.current) return;
+        if (resolveCompetingHost(message.hostId, seqMapRef.current[message.hostId])) return;
         if (hostIdRef.current && message.hostId !== hostIdRef.current && message.hostId !== pendingHostRef.current) return;
         if (!hostIdRef.current) setHostBoth(message.hostId, hostName || 'Host');
         setQueueBoth(message.queue);
@@ -418,7 +513,7 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
         return;
       }
       case 'beat': {
-        if (isHostRef.current) return;
+        if (resolveCompetingHost(message.hostId, message.beat.seq ?? seqMapRef.current[message.hostId])) return;
         if (hostIdRef.current && message.hostId !== hostIdRef.current && message.hostId !== pendingHostRef.current) return;
         if (!hostIdRef.current || message.hostId === pendingHostRef.current) {
           setHostBoth(message.hostId, message.hostId === pendingHostRef.current ? pendingHostNameRef.current : hostNameRef.current || 'Host');
@@ -479,7 +574,12 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
         return;
       }
       case 'host-claim': {
-        if (isHostRef.current || message.from === myId) return;
+        if (message.from === myId) return;
+        if (isHostRef.current) {
+          const mySeq = seqMapRef.current[myId];
+          if (mySeq !== undefined && message.seq >= mySeq) return;
+          adoptHost(message.from, message.name);
+        }
         seqMapRef.current[message.from] = message.seq;
         nextSeqRef.current = Math.max(nextSeqRef.current, message.seq + 1);
         pendingHostRef.current = null;
@@ -521,19 +621,25 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   }
 
   function finishHostCreate() {
+    reassertedForRef.current = null;
     setHoldBoth(false);
-    seqMapRef.current = { [myId]: 0 };
-    nextSeqRef.current = 1;
-    const initial: RoomEntry[] = adapterRef.current.getQueue().slice(0, MAX_ROOM_QUEUE).map((entry) => ({
-      key: entry.key,
-      video: entry.video,
-      byId: myId,
-      byName: myNameRef.current,
-      at: Date.now(),
-    }));
-    setQueueBoth(initial);
-    const state = adapterRef.current.getState();
-    setCurrentKeyBoth(state.key ?? initial[0]?.key ?? null);
+    const rejoining = rejoiningHostRef.current;
+    if (!rejoining) {
+      // A freshly created room starts empty. The host's personal queue is
+      // never imported into the room; songs enter only when someone adds
+      // them (the first one starts room playback). Reconnects of an
+      // existing room keep the in-memory room queue instead.
+      seqMapRef.current = { [myId]: 0 };
+      nextSeqRef.current = 1;
+      setQueueBoth([]);
+      setCurrentKeyBoth(null);
+    } else {
+      if (seqMapRef.current[myId] === undefined) seqMapRef.current[myId] = 0;
+      nextSeqRef.current = Math.max(nextSeqRef.current, 1,
+        ...Object.values(seqMapRef.current).map((value) => value + 1));
+      const state = adapterRef.current.getState();
+      setCurrentKeyBoth(trackedBeatKey(queueRef.current, state.key, currentKeyRef.current));
+    }
     setHostBoth(myId, myNameRef.current);
     setIsHostBoth(true);
     setPhaseBoth('inroom');
@@ -541,23 +647,30 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     refreshMembers();
   }
 
-  function failJoin() {
+  /**
+   * Keep asking the host for a snapshot until they answer. There is
+   * deliberately no hard failure: a host who minimized the app (frozen
+   * WebView timers, expired presence) looks exactly like a nonexistent
+   * room for a few seconds, and declaring "no room found" then would
+   * forget a perfectly good code. The connecting screen offers Cancel;
+   * when the host foregrounds and rejoins, the next request syncs.
+   */
+  function startJoinRetry() {
     clearJoinTimers();
-    if (phaseRef.current !== 'connecting') return;
-    cleanupSession();
-    setError('No room found for that code. Check the code and that the host still has the room open.');
-  }
-
-  function startJoinRetry(timeoutMs = JOIN_TIMEOUT_MS) {
     requestSnapshot();
     joinRetryRef.current = setInterval(requestSnapshot, 700);
-    joinTimeoutRef.current = setTimeout(failJoin, timeoutMs);
+    joinTimeoutRef.current = setTimeout(() => {
+      if (phaseRef.current !== 'connecting') return;
+      setStatus('Waiting for the host — if they minimized the app, this connects when they return…');
+    }, JOIN_TIMEOUT_MS);
   }
 
   /** Re-open the channel for the same code/role (dead socket after backgrounding). */
   function reopenSession() {
     const code = codeRef.current;
     if (!code || phaseRef.current === 'idle') return;
+    lastReopenAtRef.current = Date.now();
+    pendingReopenRef.current = false;
     if (phaseRef.current !== 'connecting') {
       pendingRoleRef.current = isHostRef.current ? 'host' : 'guest';
     }
@@ -567,14 +680,23 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
 
   /**
    * Coming back to the foreground: nudge the socket, force an immediate
-   * resync, and reopen the channel if nothing answered within a few seconds
-   * (a server-closed channel never rejoins on its own).
+   * resync (buffered by the transport until the channel rejoins), and
+   * reopen the channel if nothing re-subscribed within a few seconds —
+   * whatever the last status label was. The old check only reopened for
+   * CLOSED/CHANNEL_ERROR or a stale-beat guest, so a TIMED_OUT host (or a
+   * channel whose subscribe() became a no-op) stayed dead forever.
    */
   function resyncNow() {
     if (phaseRef.current === 'idle') return;
     const at = Date.now();
     lastResyncAtRef.current = at;
+    const resumeGen = ++resumeGenerationRef.current;
     sessionRef.current?.reconnect?.();
+    if (pendingReopenRef.current) {
+      pendingReopenRef.current = false;
+      reopenSession();
+      return;
+    }
     if (isHostRef.current) {
       broadcastQueue(queueRef.current);
       sendBeat(true);
@@ -583,18 +705,18 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
       requestSnapshot();
     }
     window.setTimeout(() => {
-      if (phaseRef.current === 'idle' || lastSubscribedAtRef.current >= at) return;
-      const status = lastChannelStatusRef.current;
-      const staleGuest = !isHostRef.current && phaseRef.current === 'inroom'
-        && Date.now() - lastBeatReceivedRef.current > 8000;
-      if (staleGuest || status === 'CLOSED' || status === 'CHANNEL_ERROR') reopenSession();
-    }, 4000);
+      if (phaseRef.current === 'idle' || resumeGenerationRef.current !== resumeGen) return;
+      if (lastSubscribedAtRef.current >= at) return; // socket recovered on the same channel
+      reopenSession();
+    }, 3500);
   }
 
   function handleStatus(status: string) {
     lastChannelStatusRef.current = status;
     if (status === 'SUBSCRIBED') {
       lastSubscribedAtRef.current = Date.now();
+      reopenAttemptsRef.current = 0;
+      pendingReopenRef.current = false;
       sessionRef.current?.track({ id: myId, name: myNameRef.current });
       if (!subscribedOnceRef.current) {
         subscribedOnceRef.current = true;
@@ -605,9 +727,7 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
             setStatus('Listening together');
           }
         } else if (pendingRoleRef.current === 'guest') {
-          const restoreTimeout = restoreJoinRef.current ? 12000 : JOIN_TIMEOUT_MS;
-          restoreJoinRef.current = false;
-          startJoinRetry(restoreTimeout);
+          startJoinRetry();
         }
       } else if (phaseRef.current === 'inroom') {
         // Reconnected after a network drop: re-sync from the host.
@@ -618,30 +738,40 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
           requestSnapshot();
           pingNow();
         }
+      } else if (phaseRef.current === 'connecting' && pendingRoleRef.current === 'guest') {
+        // Same channel re-subscribed while a join/rejoin is still waiting
+        // for its first snapshot: make sure the retry loop is running.
+        if (!joinRetryRef.current) startJoinRetry();
       }
       return;
     }
     if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') && phaseRef.current !== 'idle') {
+      // The server closed/errored the channel (heartbeat starved while
+      // backgrounded): it will not rejoin by itself. Back off and reopen
+      // the same room/role instead of silently leaving it.
       setStatus('Reconnecting…');
-    }
-    if (status === 'CLOSED' && phaseRef.current !== 'idle') {
-      // Server closed the channel (e.g. heartbeat starved while backgrounded):
-      // it will not rejoin by itself, so reopen it as the same member/role.
-      window.setTimeout(() => {
-        if (phaseRef.current !== 'idle' && lastChannelStatusRef.current === 'CLOSED') reopenSession();
-      }, 1200);
+      scheduleReopen();
     }
   }
 
   function openSession(roomCode: string) {
-    sessionRef.current?.close();
+    const generation = ++sessionGenerationRef.current;
+    const previous = sessionRef.current;
+    sessionRef.current = null;
     subscribedOnceRef.current = false;
     presenceRef.current = [];
-    sessionRef.current = openRoomChannel(roomCode, myId, {
-      onMessage: handleMessage,
-      onPresence: handlePresence,
-      onStatus: handleStatus,
-    });
+    // Await the old channel's teardown before creating the new one on the
+    // same topic — supabase-js would otherwise hand back the dying channel
+    // and subscribe() on it is a no-op (see RoomSession.close).
+    void (async () => {
+      if (previous) await previous.close().catch(() => {});
+      if (generation !== sessionGenerationRef.current || phaseRef.current === 'idle') return;
+      sessionRef.current = openRoomChannel(roomCode, myId, {
+        onMessage: handleMessage,
+        onPresence: handlePresence,
+        onStatus: handleStatus,
+      });
+    })();
   }
 
   function createRoom(nameRaw: string): boolean {
@@ -852,18 +982,44 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   // rejoin on next launch instead of silently leaving the room.
   useEffect(() => {
     if (phase === 'inroom') {
-      const saved: PersistedRoom = {
-        code, myId, name: myNameRef.current, isHost: isHostRef.current, queue: queueRef.current,
-        seq: seqMapRef.current, nextSeq: nextSeqRef.current,
-        currentKey: currentKeyRef.current, hold: personalHoldRef.current,
-      };
-      write(ROOM_SESSION_KEY, saved);
+      persistSession();
     } else if (phase === 'idle' && sessionCheckedRef.current) {
       // Guarded: on first mount the restore effect below must read the
       // persisted session before this effect may clear it.
       write(ROOM_SESSION_KEY, null);
     }
   }, [phase, code, queue, currentKey, isHost, myName, personalHold, myId]);
+
+  // While connecting/in a room on Android, hold a lightweight foreground
+  // service so minimizing the app does not freeze/kill the WebView process
+  // (and with it the realtime socket) mid-room.
+  useEffect(() => {
+    nativeSetRoomKeepAlive(phase !== 'idle', code);
+  }, [phase, code]);
+
+  // Transport watchdog: catches channels that died quietly (no status
+  // callback, no beats) without waiting for the next foreground event.
+  useEffect(() => {
+    if (phase === 'idle') return;
+    const timer = setInterval(() => {
+      if (document.hidden || phaseRef.current === 'idle') return;
+      const now = Date.now();
+      if (now - lastReopenAtRef.current < 8000) return;
+      if (needsChannelReopen({
+        status: lastChannelStatusRef.current,
+        phase: phaseRef.current,
+        isHost: isHostRef.current,
+        now,
+        lastSubscribedAt: lastSubscribedAtRef.current,
+        lastBeatAt: lastBeatReceivedRef.current,
+      })) {
+        setStatus('Reconnecting…');
+        reopenSession();
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
 
   // Relaunch after process death: rejoin as a guest under the same member id.
   // If this device was the host and nobody else claimed the room meanwhile,
@@ -883,7 +1039,6 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     setQueueBoth(Array.isArray(saved.queue) ? saved.queue : []);
     setCurrentKeyBoth(saved.currentKey ?? null);
     if (saved.hold) setHoldBoth(true);
-    restoreJoinRef.current = true;
     pendingRoleRef.current = 'guest';
     setError('');
     setStatus('Rejoining room…');
@@ -892,28 +1047,50 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
     if (saved.isHost) {
       // Sole-host resurrection: if this device was hosting and nobody else is
       // in the room, no snapshot will ever arrive (there is no other host).
-      // Re-claim hosting with the restored queue instead of timing out.
-      window.setTimeout(() => {
-        if (phaseRef.current !== 'connecting') return;
+      // Re-claim hosting with the restored queue. Poll instead of a one-shot
+      // timer: presence sync may not have landed by any fixed deadline, and
+      // missing it used to leave the restored host stuck outside the room.
+      if (resurrectionTimerRef.current) clearInterval(resurrectionTimerRef.current);
+      resurrectionTimerRef.current = setInterval(() => {
+        if (phaseRef.current !== 'connecting') {
+          if (resurrectionTimerRef.current) clearInterval(resurrectionTimerRef.current);
+          resurrectionTimerRef.current = null;
+          return;
+        }
         if (presenceRef.current.length !== 1 || presenceRef.current[0]?.id !== myId) return;
+        if (resurrectionTimerRef.current) clearInterval(resurrectionTimerRef.current);
+        resurrectionTimerRef.current = null;
         clearJoinTimers();
         setPhaseBoth('inroom');
         claimHost();
         setStatus('Listening together');
-      }, 5000);
+      }, 1000);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Foreground again (home-screen return / tab visible): force a resync now
-  // instead of waiting for heartbeat timeouts to notice a dead socket.
+  // Backgrounding (minimize/home): snapshot the session for process-death
+  // recovery. Foreground again (home-screen return / tab visible / network
+  // back): force a resync now instead of waiting for heartbeat timeouts to
+  // notice a dead socket — a minimized app must come back *in* the room,
+  // reconnecting if needed, never silently out of it.
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        persistSession();
+      } else {
+        resyncNow();
+      }
+    };
     const onVisible = () => { if (!document.hidden) resyncNow(); };
-    document.addEventListener('visibilitychange', onVisible);
+    const onOnline = () => resyncNow();
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('spotitube-resume', onVisible);
+    window.addEventListener('online', onOnline);
     return () => {
-      document.removeEventListener('visibilitychange', onVisible);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('spotitube-resume', onVisible);
+      window.removeEventListener('online', onOnline);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -921,7 +1098,11 @@ export function useRoom(adapter: RoomAdapter, onNotice?: (message: string) => vo
   useEffect(() => () => {
     clearJoinTimers();
     cancelPromotion();
-    sessionRef.current?.close();
+    if (reopenTimerRef.current) clearTimeout(reopenTimerRef.current);
+    if (resurrectionTimerRef.current) clearInterval(resurrectionTimerRef.current);
+    sessionGenerationRef.current++;
+    void sessionRef.current?.close().catch(() => {});
+    nativeSetRoomKeepAlive(false, '');
   }, []);
 
   return {

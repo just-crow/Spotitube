@@ -26,7 +26,12 @@ export type PresenceMember = { id: string; name: string };
 export type RoomSession = {
   send: (message: RoomMessage) => void;
   track: (member: PresenceMember) => void;
-  close: () => void;
+  /** Fully tear the channel down. Must be awaited before opening a new
+   * channel on the same topic: supabase-js returns the still-present old
+   * channel for a duplicate topic, and subscribe() on a non-closed channel
+   * is a no-op — reopening synchronously after close() silently replaces
+   * the session with a dead channel. */
+  close: () => Promise<void>;
   /** Nudge the underlying socket to reconnect (e.g. after backgrounding). */
   reconnect?: () => void;
 };
@@ -65,21 +70,69 @@ export function openRoomChannel(code: string, memberId: string, callbacks: Callb
     callbacks.onPresence(members);
   });
 
-  void channel.subscribe((status) => callbacks.onStatus(status));
+  // Messages sent before the channel finishes joining (exactly what happens
+  // when resyncing right after foregrounding) would otherwise be dropped by
+  // supabase-js. Buffer them and flush once subscribed; beats/queues are
+  // repeated by the sender anyway, so a capped FIFO is plenty.
+  let joined = false;
+  const pending: RoomMessage[] = [];
+  const flush = () => {
+    while (joined && pending.length) {
+      const message = pending.shift()!;
+      void channel.send({ type: 'broadcast', event: 'room', payload: message }).catch(() => {});
+    }
+  };
+
+  void channel.subscribe((status) => {
+    joined = status === 'SUBSCRIBED';
+    if (joined) flush();
+    callbacks.onStatus(status);
+  });
 
   return {
     send(message) {
-      void channel.send({ type: 'broadcast', event: 'room', payload: message }).catch(() => {});
+      if (!joined) {
+        if (pending.length >= 100) pending.shift();
+        pending.push(message);
+        return;
+      }
+      void channel.send({ type: 'broadcast', event: 'room', payload: message }).catch(() => {
+        if (pending.length < 100) pending.push(message);
+      });
     },
     track(member) {
       void channel.track(member).catch(() => {});
     },
-    close() {
-      void supabase.removeChannel(channel).catch(() => {});
+    async close() {
+      joined = false;
+      pending.length = 0;
+      try {
+        // Short leave timeout: on a dead socket the default 10s unsubscribe
+        // would stall reopening for no benefit — the socket is gone anyway.
+        await channel.unsubscribe(2000);
+      } catch { /* socket already gone */ }
+      try {
+        await Promise.race([
+          supabase.removeChannel(channel),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      } catch { /* already removed */ }
+      try {
+        // Ensure the topic is released even if leave timed out, so the next
+        // supabase.channel() call creates a fresh channel (see close() docs).
+        (channel as unknown as { teardown?: () => void }).teardown?.();
+      } catch { /* nothing left to release */ }
     },
     reconnect() {
-      try { void (supabase.realtime as { reconnect?: () => unknown }).reconnect?.(); }
-      catch { /* the reopen path in useRoom covers a dead socket */ }
+      try {
+        const realtime = supabase.realtime as unknown as {
+          isConnected?: () => boolean;
+          connect?: () => unknown;
+          reconnect?: () => unknown;
+        };
+        if (realtime.isConnected?.()) void realtime.reconnect?.();
+        else void realtime.connect?.();
+      } catch { /* the reopen path in useRoom covers a dead socket */ }
     },
   };
 }

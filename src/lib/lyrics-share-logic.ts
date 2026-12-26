@@ -18,9 +18,7 @@ export type VoteAggregate = { up: number; down: number };
 export const PROMOTION_MIN_VOTES = 3;
 export const PROMOTION_MIN_RATIO = 0.8;
 
-/** Stable identity for a lyrics text: same words/lines, regardless of timing source. */
-export function lyricsTextKey(lines: readonly { text: string }[]): string {
-  const text = lines.map((line) => line.text.trim()).filter(Boolean).join('\n');
+function hashText(text: string): string {
   // cyrb53 — small, stable across devices (no crypto dependency).
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
@@ -32,6 +30,137 @@ export function lyricsTextKey(lines: readonly { text: string }[]): string {
   h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+
+/** Stable identity for a lyrics text: same words/lines, regardless of timing source. */
+export function lyricsTextKey(lines: readonly { text: string }[]): string {
+  return hashText(lines.map((line) => line.text.trim()).filter(Boolean).join('\n'));
+}
+
+/**
+ * Identity of one particular timing of a lyrics text. Two listeners rarely
+ * generate byte-identical timings, so every distinct generated copy gets its
+ * own variant id — that is what lets a better timing coexist with (and be
+ * recommended over) the copy currently on screen instead of being discarded
+ * as a duplicate of the text it times.
+ */
+export function lyricsVariantKey(lines: readonly LyricLine[]): string {
+  const normalized = lines.map((line) => ({
+    time: line.time,
+    text: line.text,
+    words: (line.words ?? []).map((word) => ({
+      time: word.time,
+      endTime: word.endTime ?? null,
+      text: word.text,
+    })),
+  }));
+  return hashText(JSON.stringify(normalized));
+}
+
+export type LyricsTimingCoverage = {
+  lyricLines: number;
+  timedLines: number;
+  timedWords: number;
+  totalWords: number;
+};
+
+/** How completely a timing covers the words: lines/words carrying word timings. */
+export function lyricsTimingCoverage(lines: readonly LyricLine[]): LyricsTimingCoverage {
+  let lyricLines = 0;
+  let timedLines = 0;
+  let timedWords = 0;
+  let totalWords = 0;
+  for (const line of lines) {
+    if (!/\p{L}/u.test(line.text)) continue;
+    lyricLines++;
+    totalWords += line.text.match(/\S+/g)?.length ?? 0;
+    if (line.words?.length) {
+      timedLines++;
+      timedWords += line.words.length;
+    }
+  }
+  return { lyricLines, timedLines, timedWords, totalWords };
+}
+
+export type SharedLyricsCandidate = {
+  variantKey: string;
+  lines: readonly LyricLine[];
+  aggregate: VoteAggregate;
+  promoted: boolean;
+  createdAt?: string | null;
+};
+
+/**
+ * Confidence-adjusted positive rating (Wilson score lower bound, z=1.96):
+ * 0 with no votes, rising with both the positive ratio and the number of
+ * votes — a 3/3 copy scores well below a 20/20 one, so a handful of early
+ * votes cannot outweigh solid alignment coverage on their own.
+ */
+export function lyricsRatingScore(aggregate: VoteAggregate): number {
+  const n = aggregate.up + aggregate.down;
+  if (n <= 0) return 0;
+  const z = 1.96;
+  const p = aggregate.up / n;
+  const denom = 1 + (z * z) / n;
+  const centre = p + (z * z) / (2 * n);
+  const margin = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+  return Math.max(0, Math.min(1, (centre - margin) / denom));
+}
+
+/** Coverage weight vs rating weight in the combined quality score. */
+export const LYRICS_COVERAGE_WEIGHT = 0.65;
+export const LYRICS_RECOMMENDATION_MARGIN = 0.05;
+
+/**
+ * Combined quality of one timing: alignment coverage dominates (more lines
+ * word-timed is the main thing listeners feel), community rating breaks
+ * ties and can compensate for slightly less coverage when it is much
+ * better trusted. An unvoted copy (e.g. your own fresh generation) scores
+ * on coverage alone, so anyone else's better-aligned *or* better-rated
+ * timing can outscore it.
+ */
+export function lyricsQualityScore(candidate: Pick<SharedLyricsCandidate, 'lines' | 'aggregate'>): number {
+  const cov = lyricsTimingCoverage(candidate.lines);
+  const lineRatio = cov.lyricLines ? cov.timedLines / cov.lyricLines : 0;
+  const wordRatio = cov.totalWords ? cov.timedWords / cov.totalWords : 0;
+  const coverage = 0.7 * lineRatio + 0.3 * wordRatio;
+  return LYRICS_COVERAGE_WEIGHT * coverage + (1 - LYRICS_COVERAGE_WEIGHT) * lyricsRatingScore(candidate.aggregate);
+}
+
+/**
+ * Ordering for picking the shared copy to show first: combined quality
+ * score, then promotion, coverage, vote tally, recency as tiebreaks.
+ */
+export function compareSharedLyrics(a: SharedLyricsCandidate, b: SharedLyricsCandidate): number {
+  const scoreDiff = lyricsQualityScore(b) - lyricsQualityScore(a);
+  if (scoreDiff) return scoreDiff;
+  if (a.promoted !== b.promoted) return a.promoted ? -1 : 1;
+  const covA = lyricsTimingCoverage(a.lines);
+  const covB = lyricsTimingCoverage(b.lines);
+  if (covA.timedLines !== covB.timedLines) return covB.timedLines - covA.timedLines;
+  if (covA.timedWords !== covB.timedWords) return covB.timedWords - covA.timedWords;
+  const netA = a.aggregate.up - a.aggregate.down;
+  const netB = b.aggregate.up - b.aggregate.down;
+  if (netA !== netB) return netB - netA;
+  return (b.createdAt ?? '').localeCompare(a.createdAt ?? '');
+}
+
+/**
+ * Should `candidate` be recommended over what is on screen (`current` may
+ * be the listener's own generated timing or an older shared copy)? Yes when
+ * its combined alignment+rating score beats the current score by a clear
+ * margin — so more aligned lines, or a better community rating at equal
+ * alignment, or a strong rating compensating for slightly fewer lines,
+ * all count; a copy listeners are voting down, a mere re-upload of the
+ * same timing, and novelty alone never do.
+ */
+export function isBetterSharedLyrics(
+  candidate: SharedLyricsCandidate,
+  current: SharedLyricsCandidate,
+): boolean {
+  if (candidate.variantKey === current.variantKey) return false;
+  if (candidate.aggregate.up <= candidate.aggregate.down) return false;
+  return lyricsQualityScore(candidate) > lyricsQualityScore(current) + LYRICS_RECOMMENDATION_MARGIN;
 }
 
 export function aggregateVotes(votes: readonly number[]): VoteAggregate {
@@ -71,8 +200,10 @@ export function shouldApplyShared(input: SharedApplyInput): boolean {
 export type FeedbackEntry = { vote: 1 | -1 | 0; dismissed?: boolean };
 export type FeedbackState = Record<string, FeedbackEntry>;
 
-export function feedbackKey(videoId: string, textKey: string): string {
-  return videoId + '|' + textKey;
+export function feedbackKey(videoId: string, textKey: string, variantKey?: string): string {
+  // Without a variant this is the legacy text-level key, still honoured as
+  // the fallback entry for every variant of that text.
+  return variantKey ? `${videoId}|${textKey}|${variantKey}` : videoId + '|' + textKey;
 }
 
 export function recordLyricsVote(state: FeedbackState, key: string, vote: LyricsVote): FeedbackState {

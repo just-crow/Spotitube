@@ -176,6 +176,13 @@ public final class MainActivity extends Activity {
         web.getSettings().setDisplayZoomControls(false);
         web.getSettings().setUseWideViewPort(true);
         web.getSettings().setLoadWithOverviewMode(false);
+        // Keep the renderer important even when the activity is backgrounded
+        // (minimized), so the system is far less likely to freeze/kill its
+        // timers and sockets mid-room. waivedWhenForegrounded=false: the
+        // priority is not waived just because the app is in the foreground.
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+        }
         web.getSettings().setAllowFileAccess(false);
         web.getSettings().setAllowContentAccess(false);
         web.addJavascriptInterface(new Bridge(), "SpotitubeAndroid");
@@ -833,6 +840,11 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface public String downloadQueue() { return DownloadService.snapshot(MainActivity.this); }
+
+        /** Foreground keep-alive while a Listen Together room is active (see RoomService). */
+        @JavascriptInterface public void setRoomKeepAlive(boolean active, String code) {
+            RoomService.command(MainActivity.this, active, code);
+        }
         @JavascriptInterface public void cancelDownload(String id) {
             DownloadService.command(MainActivity.this, "cancel", id, "", "", "");
         }
@@ -876,9 +888,15 @@ public final class MainActivity extends Activity {
         resumed = true;
         handler.removeCallbacks(poll);
         poll.run();
+        // Undo any WebView-level JS pausing; the page re-dispatches its
+        // room resync on 'spotitube-resume' below.
+        web.onResume();
         web.evaluateJavascript("window.dispatchEvent(new Event('spotitube-resume'))", null);
         updates.onStart();
     }
+    // Deliberately no web.onPause(): it suspends JS timers while minimized,
+    // which starves the Listen Together realtime heartbeat and drops the
+    // room. Playback lives in PlaybackService, not the WebView.
     @Override protected void onPause() { resumed = false; super.onPause(); }
     @Override public void onBackPressed() {
         web.evaluateJavascript("window.dispatchEvent(new Event('spotitube-back', {cancelable:true}))",

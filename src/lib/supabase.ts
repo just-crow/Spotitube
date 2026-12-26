@@ -13,6 +13,14 @@ const SUPABASE_PUBLISHABLE_KEY =
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: { persistSession: true, storageKey: 'spotitube-auth' },
+  realtime: {
+    // Heartbeat from a dedicated worker instead of a page timer: Android
+    // throttles/freezes timers in a hidden WebView when the app is
+    // minimized, which starves the socket heartbeat and the server drops
+    // the channel (presence expires — the room "does not exist" for anyone
+    // trying to join). Worker timers are exempt from page throttling.
+    worker: typeof Worker !== 'undefined',
+  },
 });
 
 export type ResumePosition = {

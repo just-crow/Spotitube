@@ -32,6 +32,8 @@ export type Beat = {
   playing: boolean;
   /** Host clock (Date.now() on the host device) when the beat was sent. */
   hostNow: number;
+  /** Host's join-order sequence; arbitrates between two members who both think they host. */
+  seq?: number;
 };
 
 export type ClockSample = { t0: number; hostNow: number; t1: number };
@@ -62,6 +64,50 @@ export function cleanDisplayName(input: string, fallback = 'Guest'): string {
 export function currentIndexOf(queue: RoomEntry[], currentKey: string | null | undefined): number {
   if (!currentKey) return -1;
   return queue.findIndex((entry) => entry.key === currentKey);
+}
+
+/**
+ * The key a host beat may broadcast: only a track that belongs to the room
+ * queue. A freshly created room starts empty, so the host's solo playback
+ * (which is deliberately not imported into the room) beats as "nothing
+ * loaded" instead of leaking a foreign key to guests.
+ */
+export function trackedBeatKey(
+  queue: RoomEntry[],
+  stateKey: string | null | undefined,
+  fallbackKey: string | null | undefined,
+): string | null {
+  const key = stateKey ?? fallbackKey ?? null;
+  return key && queue.some((entry) => entry.key === key) ? key : null;
+}
+
+export type ChannelReopenInput = {
+  /** Last realtime status callback ('SUBSCRIBED' | 'CLOSED' | 'CHANNEL_ERROR' | 'TIMED_OUT' | …). */
+  status: string;
+  phase: 'idle' | 'connecting' | 'inroom';
+  isHost: boolean;
+  now: number;
+  /** When the channel last reported SUBSCRIBED. */
+  lastSubscribedAt: number;
+  /** When a guest last heard from the host (0 = never / host). */
+  lastBeatAt: number;
+};
+
+/**
+ * Watchdog decision: is the transport dead enough that waiting for the
+ * socket's own reconnect is pointless and the channel should be reopened?
+ * A dead-status channel that never re-subscribed, or a guest who has heard
+ * no beat for a while, qualifies. A merely slow join (status still joining,
+ * no error yet) does not — the join timeout path keeps retrying snapshots.
+ */
+export function needsChannelReopen(input: ChannelReopenInput): boolean {
+  if (input.phase === 'idle') return false;
+  const deadStatus = ['CLOSED', 'CHANNEL_ERROR', 'TIMED_OUT'].includes(input.status);
+  if (deadStatus && input.now - input.lastSubscribedAt > 4000) return true;
+  if (!input.isHost && input.phase === 'inroom' && input.lastBeatAt > 0 && input.now - input.lastBeatAt > 15000) {
+    return true;
+  }
+  return false;
 }
 
 /** How many of `byId`'s songs are still waiting (after the current track, or all when idle). */

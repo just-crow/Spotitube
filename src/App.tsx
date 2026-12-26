@@ -803,7 +803,6 @@ export default function App() {
   /* ---------- Listen Together room ---------- */
 
   const room = useRoom({
-    getQueue: () => queueRef.current,
     getState: () => {
       if (isNative) {
         const state = nativeState();

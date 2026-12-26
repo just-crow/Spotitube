@@ -10,8 +10,9 @@ import type { Video, LyricWord, LyricLine } from '../types';
 import type { LyricsState } from '../hooks/useLyrics';
 import { Icon } from './Icon';
 import {
-  castLyricsVote, clearLyricsDismissal, dismissLyrics, fetchSharedLyrics, feedbackKey,
-  lyricsTextKey, readLyricsFeedback, recordLyricsVote, shouldApplyShared, uploadSharedLyrics,
+  castLyricsVote, clearLyricsDismissal, dismissLyrics, fetchSharedLyricsList, feedbackKey,
+  isBetterSharedLyrics, lyricsTextKey, lyricsTimingCoverage, lyricsVariantKey, readLyricsFeedback,
+  recordLyricsVote, shouldApplyShared, uploadSharedLyrics,
   writeLyricsFeedback, type FeedbackState, type SharedLyrics,
 } from '../lib/lyrics-share';
 
@@ -143,10 +144,18 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
       clearTimeout(closeTimer.current); setClosing(false); setFullscreen(true); setFollowing(true);
     }
   }, [fullscreenRequest]);
-  const [shared, setShared] = useState<{ id: string; key: string; result: SharedLyrics }>();
+  const [shared, setShared] = useState<{ id: string; key: string; candidates: SharedLyrics[] }>();
+  // The shared variant locked in for this track (set once, on first fetch, so
+  // a later better variant can be *recommended* instead of silently swapped
+  // in) and a variant the user declined for this track session.
+  const [sharedChoice, setSharedChoice] = useState<{ id: string; key: string; variantKey: string }>();
+  const [declinedVariant, setDeclinedVariant] = useState<{ id: string; key: string; variantKey: string }>();
+  // A shared variant the user explicitly accepted over their own generated
+  // timing for this track (generated timings otherwise take precedence).
+  const [sharedOverride, setSharedOverride] = useState<{ id: string; key: string; variantKey: string }>();
   const [feedback, setFeedback] = useState<FeedbackState>(() => readLyricsFeedback());
   const [shareNotice, setShareNotice] = useState('');
-  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); setPasteFor(undefined); setPasteText(''); setShared(undefined); setShareNotice(''); }, [video?.id]);
+  useEffect(() => { setChosen(undefined); setSearching(false); setMatches([]); setPasteFor(undefined); setPasteText(''); setShared(undefined); setSharedChoice(undefined); setDeclinedVariant(undefined); setSharedOverride(undefined); setShareNotice(''); }, [video?.id]);
   const [offset, setOffset] = useState(0);
   const activeRef = useRef<HTMLParagraphElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -223,33 +232,93 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     return () => { disposed = true; window.clearInterval(timer); };
   }, [video?.id, key, alignmentOffset]);
 
-  // Shared word timings other listeners rated good: fetched once per track.
+  // Shared word timings other listeners rated good: fetched per track and
+  // re-polled, so a better variant published mid-track can be recommended
+  // to a listener who is already using a shared copy.
   useEffect(() => {
     if (!video || key === '[]') return;
     const id = video.id;
     let disposed = false;
-    void fetchSharedLyrics(id, textKey).then((result) => {
-      if (!disposed && result) setShared({ id, key: textKey, result });
+    const load = () => void fetchSharedLyricsList(id, textKey).then((candidates) => {
+      if (!disposed) setShared({ id, key: textKey, candidates });
     });
-    return () => { disposed = true; };
+    load();
+    const timer = window.setInterval(load, 30_000);
+    return () => { disposed = true; window.clearInterval(timer); };
   }, [video?.id, textKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const feedbackEntry = video ? feedback[feedbackKey(video.id, textKey)] : undefined;
-  const dismissedLyrics = Boolean(feedbackEntry?.dismissed);
-  const generatedActive = !dismissedLyrics && generated && generated.id === video?.id && generated.key === key
-    ? generated : undefined;
-  const sharedResult = shared && video && shared.id === video.id && shared.key === textKey ? shared.result : undefined;
-  const sharedActive = !generatedActive && sharedResult && shouldApplyShared({
-    aggregate: sharedResult.aggregate,
-    myVote: feedbackEntry?.vote ?? 0,
-    dismissed: dismissedLyrics,
-  }) ? sharedResult : undefined;
-  const lines = generatedActive ? generatedActive.lines : sharedActive ? sharedActive.lines : sourceLines;
-  const usingGenerated = Boolean(generatedActive);
+  // Feedback is recorded per timing variant; the legacy text-level entry
+  // (from before variants existed) still applies to every variant.
+  const feedbackFor = (videoId: string, variantKey: string) =>
+    feedback[feedbackKey(videoId, textKey, variantKey)] ?? feedback[feedbackKey(videoId, textKey)];
+
+  const generatedRaw = generated && generated.id === video?.id && generated.key === key ? generated : undefined;
+  const generatedVariantKey = generatedRaw ? 'local:' + lyricsVariantKey(generatedRaw.lines) : undefined;
+  const generatedEntry = video && generatedVariantKey ? feedbackFor(video.id, generatedVariantKey) : undefined;
+  const generatedActive = generatedRaw && !generatedEntry?.dismissed && (generatedEntry?.vote ?? 0) >= 0
+    ? generatedRaw : undefined;
+
+  const sharedCandidates = shared && video && shared.id === video.id && shared.key === textKey
+    ? shared.candidates : [];
+  const applicableShared = video ? sharedCandidates.filter((candidate) => {
+    const entry = feedbackFor(video.id, candidate.variantKey);
+    return shouldApplyShared({
+      aggregate: candidate.aggregate,
+      myVote: entry?.vote ?? 0,
+      dismissed: Boolean(entry?.dismissed),
+    });
+  }) : [];
+  // Lock in the first applicable variant for this track. Later polls may
+  // surface a better one; that becomes a recommendation (below), not a
+  // silent swap. Accepting a recommendation re-locks the choice.
+  const choiceForTrack = sharedChoice && video && sharedChoice.id === video.id && sharedChoice.key === textKey
+    ? sharedChoice : undefined;
+  useEffect(() => {
+    if (!video || choiceForTrack || !applicableShared.length) return;
+    setSharedChoice({ id: video.id, key: textKey, variantKey: applicableShared[0].variantKey });
+  }, [video?.id, textKey, choiceForTrack?.variantKey, applicableShared[0]?.variantKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const chosenShared = choiceForTrack
+    ? applicableShared.find((candidate) => candidate.variantKey === choiceForTrack.variantKey)
+    : undefined;
+  const overrideForTrack = sharedOverride && video && sharedOverride.id === video.id && sharedOverride.key === textKey
+    ? sharedOverride : undefined;
+  const overrideShared = overrideForTrack
+    ? applicableShared.find((candidate) => candidate.variantKey === overrideForTrack.variantKey)
+    : undefined;
+  const sharedActive = overrideShared ?? (!generatedActive ? (chosenShared ?? applicableShared[0]) : undefined);
+
+  // What a recommendation has to beat: the shared copy on screen, or — when
+  // the listener is using their own generated timing — that timing itself
+  // (scored on coverage alone unless they already rated/published it, in
+  // which case its pool votes count). Someone else's timing that aligns
+  // more lines or is better rated wins, so it is always recommended over
+  // yours; accepting it overrides the generated timing for this track.
+  const ownPoolCopy = generatedRaw && video
+    ? sharedCandidates.find((candidate) => candidate.variantKey === lyricsVariantKey(generatedRaw.lines))
+    : undefined;
+  const currentForCompare = sharedActive ?? (generatedActive && generatedVariantKey ? {
+    variantKey: generatedVariantKey,
+    lines: generatedActive.lines,
+    aggregate: ownPoolCopy?.aggregate ?? { up: 0, down: 0 },
+    promoted: false,
+  } : undefined);
+  // A better shared variant than the one on screen (dismissed recommendations
+  // for the same variant are not repeated; a still-better one may reappear).
+  // Only other listeners' timings are recommended — never your own copy.
+  const declinedForTrack = declinedVariant && video && declinedVariant.id === video.id && declinedVariant.key === textKey
+    ? declinedVariant : undefined;
+  const recommendedShared = currentForCompare ? applicableShared.find((candidate) =>
+    !candidate.mine &&
+    candidate.variantKey !== currentForCompare.variantKey &&
+    candidate.variantKey !== declinedForTrack?.variantKey &&
+    isBetterSharedLyrics(candidate, currentForCompare)) : undefined;
+
+  const lines = sharedActive ? sharedActive.lines : generatedActive ? generatedActive.lines : sourceLines;
+  const usingGenerated = Boolean(generatedActive) && !sharedActive;
   const usingShared = Boolean(sharedActive);
-  const feedbackTarget = generatedActive ? { kind: 'local' as const, lines: generatedActive.lines }
-    : sharedActive ? { kind: 'shared' as const, lines: sharedActive.lines } : undefined;
-  const myVote = feedbackEntry?.vote ?? 0;
+  const feedbackTarget = sharedActive ? { kind: 'shared' as const, lines: sharedActive.lines, variantKey: sharedActive.variantKey }
+    : generatedActive && generatedVariantKey ? { kind: 'local' as const, lines: generatedActive.lines, variantKey: generatedVariantKey } : undefined;
+  const myVote = video && feedbackTarget ? (feedbackFor(video.id, feedbackTarget.variantKey)?.vote ?? 0) : 0;
   const timedLineCount = lines.filter(line => line.words?.length).length;
   const lyricLineCount = lines.filter(line => /\p{L}/u.test(line.text)).length;
   const timingLabel = timedLineCount === 0 ? 'Synced lyrics' : timedLineCount < lyricLineCount
@@ -261,7 +330,8 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     setTimingPrompt(undefined);
     // Explicitly (re)generating is a vote of confidence: undismiss timings.
     if (video) {
-      const next = clearLyricsDismissal(feedback, feedbackKey(video.id, textKey));
+      let next = clearLyricsDismissal(feedback, feedbackKey(video.id, textKey));
+      if (generatedVariantKey) next = clearLyricsDismissal(next, feedbackKey(video.id, textKey, generatedVariantKey));
       setFeedback(next);
       writeLyricsFeedback(next);
     }
@@ -275,43 +345,46 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
   }
   async function refreshShared() {
     if (!video) return;
-    const fresh = await fetchSharedLyrics(video.id, textKey);
-    if (fresh) setShared({ id: video.id, key: textKey, result: fresh });
+    const candidates = await fetchSharedLyricsList(video.id, textKey);
+    setShared({ id: video.id, key: textKey, candidates });
   }
 
   /**
    * Rate the generated/shared timings on screen. Good local timings are
-   * published to the shared pool so other listeners get word-synced lyrics
-   * too; a downvote reverts this device to the normal lyrics (via the
-   * recorded dismissal) and demotes the shared copy for everyone.
+   * published to the shared pool (as their own variant, so a better copy
+   * never has to displace an existing one to be shared) so other listeners
+   * get word-synced lyrics too; a downvote demotes that variant for
+   * everyone and reverts this device from it.
    */
   async function rateGenerated(vote: 1 | -1) {
     if (!video || !feedbackTarget) return;
-    const entryKey = feedbackKey(video.id, textKey);
+    const entryKey = feedbackKey(video.id, textKey, feedbackTarget.variantKey);
     const next = recordLyricsVote(feedback, entryKey, vote);
     setFeedback(next);
     writeLyricsFeedback(next);
+    const serverVariant = feedbackTarget.kind === 'local' ? lyricsVariantKey(feedbackTarget.lines) : feedbackTarget.variantKey;
     if (vote > 0) {
       if (feedbackTarget.kind === 'local') {
         const sharedOk = await uploadSharedLyrics(video.id, textKey, feedbackTarget.lines);
-        const voteOk = await castLyricsVote(video.id, textKey, 1);
+        const voteOk = await castLyricsVote(video.id, textKey, 1, serverVariant);
         setShareNotice(sharedOk && voteOk ? 'Shared with other listeners — thanks!'
           : sharedOk ? 'Shared with other listeners.'
           : 'Rating saved. Sharing is unavailable right now.');
       } else {
-        const voteOk = await castLyricsVote(video.id, textKey, 1);
+        const voteOk = await castLyricsVote(video.id, textKey, 1, serverVariant);
         setShareNotice(voteOk ? 'Thanks for rating!' : 'Rating saved on this device.');
       }
       await refreshShared();
     } else {
-      void castLyricsVote(video.id, textKey, -1);
-      setShareNotice('Back to the normal lyrics.');
+      void castLyricsVote(video.id, textKey, -1, serverVariant);
+      // Rejecting a timing falls back to any remaining shared copy, else normal lyrics.
+      setShareNotice('Switched away from that word timing.');
     }
   }
 
   function useNormalLyrics() {
-    if (!video) return;
-    const next = dismissLyrics(feedback, feedbackKey(video.id, textKey));
+    if (!video || !feedbackTarget) return;
+    const next = dismissLyrics(feedback, feedbackKey(video.id, textKey, feedbackTarget.variantKey));
     setFeedback(next);
     writeLyricsFeedback(next);
     setShareNotice('Showing the normal lyrics.');
@@ -376,6 +449,16 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
     }, 250);
     return () => clearInterval(timer);
   }, []);
+  const recommendedDetail = recommendedShared && currentForCompare ? (() => {
+    const better = lyricsTimingCoverage(recommendedShared.lines);
+    const current = lyricsTimingCoverage(currentForCompare.lines);
+    if (better.timedLines > current.timedLines) {
+      const diff = better.timedLines - current.timedLines;
+      return `${diff} more line${diff === 1 ? '' : 's'} word-synced`;
+    }
+    if (better.timedWords > current.timedWords) return 'word timing on more words';
+    return 'top-rated by other listeners';
+  })() : '';
   const header = <div className="lyrics-heading">
     <div className="lyrics-toolbar">
       <span className="lyrics-label">Lyrics</span>
@@ -401,6 +484,23 @@ export function LyricsPane({ state, time, onSeek, onRetry, video, playing = fals
           aria-label="Bad word timing, use normal lyrics" aria-pressed={myVote < 0}
           onClick={() => void rateGenerated(-1)}><Icon name="thumb-down" size={15} /></button>
         {myVote === 0 && <button type="button" className="lyrics-rate-text" onClick={useNormalLyrics}>Use normal lyrics</button>}
+      </div>
+    )}
+    {recommendedShared && video && (
+      <div className="lyrics-feedback lyrics-recommendation" role="group" aria-label="Recommended shared word timing">
+        <span>{usingGenerated ? 'Better shared word timing than yours' : 'Better shared word timing available'} — {recommendedDetail}.</span>
+        <button type="button" className="lyrics-rate-text"
+          onClick={() => {
+            setSharedChoice({ id: video.id, key: textKey, variantKey: recommendedShared.variantKey });
+            if (usingGenerated) setSharedOverride({ id: video.id, key: textKey, variantKey: recommendedShared.variantKey });
+            setShareNotice('Using the recommended word timing. Rate it below if it looks right.');
+          }}>
+          Use it
+        </button>
+        <button type="button" className="lyrics-rate-text"
+          onClick={() => setDeclinedVariant({ id: video.id, key: textKey, variantKey: recommendedShared.variantKey })}>
+          Keep current
+        </button>
       </div>
     )}
     {shareNotice && <small className="lyrics-share-notice" role="status">{shareNotice}</small>}
