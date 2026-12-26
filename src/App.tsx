@@ -59,7 +59,28 @@ const SYNC_ERRORS: Record<string, string> = {
   exchange: 'Google could not complete sign-in. Start again and verify the exact redirect URI.',
 };
 
-export default function App() {
+import {useTaste} from './hooks/useTaste';
+import {useDiscovery} from './hooks/useDiscovery';
+import {allowed,artistKey,artist,rank,recording,smartQueue,type Pick as Suggestion} from './lib/recommendations/engine';
+import {discover} from './lib/recommendations/providers';
+import {DiscoveryShelves,DiscoverySettings} from './components/Discovery';
+import {nativeUpcoming} from './lib/platform';
+
+export default function App({account,recoveryLink}:{account:string;recoveryLink:boolean}) {
+  const taste=useTaste(account);
+  const {skips,options,blocks:blockedVideos,channels:blockedChannels,follows:followedArtists}=taste;
+  const {autoplay,musicOnly:musicRadio}=options;
+  const [smart,setSmart]=useState(false);
+  const [refresh,refreshPicks]=useState(0);
+  const [why,setWhy]=useState<Suggestion>();
+  const [collection,setCollection]=useState<{title:string;items:Suggestion[]}>();
+  const [followedUploads,setFollowedUploads]=useState<Video[]>([]);
+  const skipKey=useRef('');
+  const sampleVideo=useRef<Video|undefined>(undefined);
+  const sampleId=useRef('');
+  const roomSample=useRef(false);
+  const profileRef=useRef(taste.profile);
+  profileRef.current=taste.profile;
   const [videos, save] = useState<Video[]>(() => read<Video[]>(KEYS.videos, []));
   const [likes, like] = useState<string[]>(() => read<string[]>(KEYS.likes, []));
   const [history, remember] = useState<string[]>(() => read<string[]>(KEYS.history, []));
@@ -115,33 +136,16 @@ export default function App() {
   const [libraryView, setLibraryView] = useState<'grid' | 'list'>('grid');
   const [playlistDialog, setPlaylistDialog] = useState<{ id?: string; name: string } | null>(null);
   const [playlistToDelete, setPlaylistToDelete] = useState<Playlist | null>(null);
-  const [skips, setSkips] = useState<Record<string, number>>(() => read('spotitube-skips', {}));
-  useEffect(() => { write('spotitube-skips', skips); }, [skips]);
-  const skipsRef = useRef(skips);
-  skipsRef.current = skips;
-  const [autoplay, setAutoplay] = useState(() => read('spotitube-autoplay', true));
-  useEffect(() => { write('spotitube-autoplay', autoplay); }, [autoplay]);
   const autoplayRef = useRef(autoplay);
-  autoplayRef.current = autoplay;
-  const [musicSearch, setMusicSearch] = useState(() => read('spotitube-music-search', true));
-  const [musicRadio, setMusicRadio] = useState(() => read('spotitube-music-radio', true));
-  const [blockedVideos, setBlockedVideos] = useState<Record<string,string>>(() => read('spotitube-blocked-videos', {}));
-  const [blockedChannels, setBlockedChannels] = useState<Record<string,string>>(() => read('spotitube-blocked-channels', {}));
-  const [blockTarget, setBlockTarget] = useState<Video>();
-  const recommendations = useRef({ musicRadio, blockedVideos, blockedChannels });
-  recommendations.current = { musicRadio, blockedVideos, blockedChannels };
-  useEffect(() => { write('spotitube-music-search', musicSearch); }, [musicSearch]);
-  useEffect(() => { write('spotitube-music-radio', musicRadio); }, [musicRadio]);
-  useEffect(() => { write('spotitube-blocked-videos', blockedVideos); }, [blockedVideos]);
-  useEffect(() => { write('spotitube-blocked-channels', blockedChannels); }, [blockedChannels]);
+  autoplayRef.current=autoplay;
+  const [musicSearch,setMusicSearch]=useState(()=>read('spotitube-music-search',true));
+  const [blockTarget,setBlockTarget]=useState<Video>();
+  useEffect(()=>write('spotitube-music-search',musicSearch),[musicSearch]);
   function channelKey(item: Video) { return (item.channel_url || item.channel_id || '').split(/[?#]/)[0].replace(/\/$/, ''); }
   function allowedRecommendation(item: Video) {
-    const options = recommendations.current;
-    return !options.blockedVideos[item.id] && !options.blockedChannels[channelKey(item)];
-  }
-  // Radio (not explicit search) also drops songs the listener keeps skipping.
-  function allowedRadio(item: Video) {
-    return allowedRecommendation(item) && (skipsRef.current[item.id] ?? 0) < SKIP_EXCLUDE_THRESHOLD;
+    const p=profileRef.current;
+    return !p.prefs['block:'+item.id]?.value && !p.prefs['channel:'+channelKey(item)]?.value &&
+      !p.prefs['artist:'+artistKey(item)]?.value && !p.prefs['song:'+recording(item)]?.value;
   }
 
   useEffect(() => {
@@ -226,11 +230,18 @@ export default function App() {
   useEffect(() => {
     if (!current) return;
     const previous = listenSample.current;
-    // Leaving a track before it counts as a play is a skip signal for taste.
-    if (previous.key && previous.key !== current.key && previous.videoId
-      && isSkip(previous.total, previous.duration)) {
-      const skippedId = previous.videoId;
-      setSkips((items) => ({ ...items, [skippedId]: Math.min(99, (items[skippedId] ?? 0) + 1) }));
+    if(previous.key!==current.key){
+      if(previous.key && sampleVideo.current && !roomSample.current){
+        const v={...sampleVideo.current,duration:previous.duration};
+        if(skipKey.current===previous.key && isSkip(previous.total,previous.duration))
+          taste.signal(v,'skip',sampleId.current+'s',previous.total);
+        if(previous.total>0) taste.signal(v,'listen',sampleId.current+'l',previous.total);
+      }
+      skipKey.current='';
+      sampleVideo.current=current.video;
+      sampleId.current=uuid();
+      roomSample.current=roomActiveRef.current;
+      if(current.recommended&&!roomSample.current)taste.signal(current.video,'shown',sampleId.current+'h');
     }
     const at = performance.now();
     const elapsed = (at - previous.at) / 1000;
@@ -245,6 +256,7 @@ export default function App() {
     if (!counted && duration > 0 && total >= Math.min(30, duration / 2)) {
       listenSample.current.counted = true;
       trackPlay(current.video);
+      if(!roomSample.current) taste.signal({...current.video,duration},'play',sampleId.current);
       const now = Date.now();
       setListens((items) => [{ video: current.video, at: now }, ...items.filter(
         (item) => now - item.at < 30 * 86400_000,
@@ -272,7 +284,7 @@ export default function App() {
   }
   const playCounts = new Map<string, number>([...topTracks].map(([id, value]) => [id, value.count]));
   const tasteSignals = { likes, playCounts, skips };
-  const dailyMix = buildDailyMix(videos, tasteSignals, { allowed: allowedRecommendation });
+  const dailyMix = React.useMemo(()=>buildDailyMix(videos,{likes,skips,playCounts:Object.fromEntries(Object.entries(taste.profile.tracks).map(([id,t])=>[id,t.plays]))},{allowed:allowedRecommendation}),[videos,likes,taste.profile]);
   function tasteWeightOf(item: Video) { return tasteWeight(item, tasteSignals); }
   const [volume, setVolume] = useState(isNative ? 100 : 80);
   const lastVolume = useRef(volume);
@@ -558,73 +570,40 @@ export default function App() {
 
   const [radioSeed, setRadioSeed] = useState<string | null>(null);
   const [radioLoading, setRadioLoading] = useState(false);
-  const radioRequest = useRef(0);
-  const radioSeeds = useRef<Set<string>>(new Set());
+  const radioRequest = useRef<AbortController|null>(null);
+  const radioSeeds = useRef(new Set<string>());
   const pendingAdvance = useRef(false);
   const nativeEndedRef = useRef(false);
-
-  useEffect(
-    () =>
-      onNativeEvent<RadioEvent>('spotitube-radio', ({ request, videos: found }) => {
-        if (request !== radioRequest.current) return;
-        setRadioLoading(false);
-        if (roomActiveRef.current) return;
-        const incoming = Array.isArray(found) ? found.filter((item) => item && item.id && allowedRadio(item)) : [];
-        if (!incoming.length) {
-          pendingAdvance.current = false;
-          setActionMessage('No more matching songs found. Radio settings are available in Settings.');
-          return;
-        }
-        const fresh = incoming.map((item) => ({ ...entry(item), recommended: true }));
-        setQueue((items) => {
-          const seen = new Set(items.map((item) => item.video.id));
-          const addable = fresh.filter((item) => !seen.has(item.video.id));
-          if (isNative && addable.length) nativeEnqueue(addable);
-          return addable.length ? [...items, ...addable] : items;
-        });
-      }),
-    [],
-  );
-
-  function loadRadio(seed: Video) {
-    if (roomActiveRef.current) return;
-    if (radioSeeds.current.has(seed.id)) return;
-    radioSeeds.current.add(seed.id);
-    const request = ++radioRequest.current;
-    setRadioLoading(true);
-    requestRadio(seed, request, recommendations.current.musicRadio);
+  const radioActive=useRef(false);
+  const originalOrder=useRef<string[]>([]);
+  const upcomingRef=useRef<(v:Video)=>void>(()=>{});
+  function replaceUpcoming(items:Entry[]){
+    queueRef.current=items;
+    setQueue(items);
+    if(current && isNative)nativeUpcoming(items,current.key);
   }
-
-  function startRadio(target: Video) {
-    if (roomActiveRef.current) {
-      roomAddRef.current([target], { jumpWhenHost: true });
-      return;
-    }
-    radioSeeds.current = new Set();
-    pendingAdvance.current = false;
+  function loadRadio(seed:Video){upcomingRef.current(seed);}
+  function startRadio(target:Video) {
+    if(roomActiveRef.current){roomAddRef.current([target],{jumpWhenHost:true});return;}
+    if(!options.radio){setActionMessage('Enable Radio in recommendation settings.');return;}
+    stopRadio();
+    setSmart(false);toggleShuffle(false);
+    radioActive.current=true;
     setRadioSeed(target.id);
-    playEntries([entry(target)], 0);
-    loadRadio(target);
+    playEntries([entry(target)],0);
   }
-
-  function stopRadio() {
-    pendingAdvance.current = false;
-    radioRequest.current++;
+  function stopRadio(){
+    pendingAdvance.current=false;
+    radioActive.current=false;
+    radioRequest.current?.abort();
+    radioRequest.current=null;
     radioSeeds.current.clear();
-    setRadioSeed(null);
-    setRadioLoading(false);
+    setRadioSeed(null);setRadioLoading(false);
   }
+  useEffect(()=>()=>radioRequest.current?.abort(),[]);
 
   useEffect(() => {
-    if (!radioSeed || !current) return;
-    const index = queue.findIndex((item) => item.key === current.key);
-    if (index < 0 || queue.length - 1 - index > 3) return;
-    const last = queue[queue.length - 1];
-    if (last) loadRadio(last.video);
-  }, [queue, current, radioSeed]);
-
-  useEffect(() => {
-    if (!pendingAdvance.current || !current) return;
+    if (!pendingAdvance.current || !current || room.inRoom) return;
     const index = queue.findIndex((item) => item.key === current.key);
     if (index >= 0 && index + 1 < queue.length) {
       pendingAdvance.current = false;
@@ -638,9 +617,8 @@ export default function App() {
     const index = queue.findIndex((item) => item.key === current?.key);
     const removed = queue.filter((item, offset) => offset > index && item.recommended && !allowedRecommendation(item.video));
     if (!removed.length) return;
-    if (isNative && current) removed.forEach((item) => nativeEditQueue(item.key, 0));
     const keys = new Set(removed.map((item) => item.key));
-    setQueue((items) => items.filter((item) => !keys.has(item.key)));
+    replaceUpcoming(queue.filter((item) => !keys.has(item.key)));
   }, [blockedVideos, blockedChannels, editableQueue, queue, current?.key]);
 
   const queueRef = useRef(queue);
@@ -659,7 +637,7 @@ export default function App() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncStatus, setSyncStatus] = useState('');
   const [syncMessage, setSyncMessage] = useState('');
-  const [recovery, setRecovery] = useState(false);
+  const [recovery, setRecovery] = useState(recoveryLink);
   const [newPassword, setNewPassword] = useState('');
   const [resume, setResume] = useState<ResumePosition | null>(null);
   const timeRef = useRef(0);
@@ -742,10 +720,7 @@ export default function App() {
     if (!session) return;
     try {
       const stamp = await pushState(session.user.id, {
-        likes,
-        history,
-        recent: recentVideos,
-        playlists,
+        ...libraryRef.current,
         resume: resumeRef.current,
       });
       rememberStamp(stamp);
@@ -911,9 +886,7 @@ export default function App() {
     nativeArtist(channelUrl, request);
   }
 
-  const [followedArtists, setFollowedArtists] = useState<FollowedArtist[]>(() => read('spotitube-followed-artists', []));
-  useEffect(() => { write('spotitube-followed-artists', followedArtists); }, [followedArtists]);
-  const [followedUploads, setFollowedUploads] = useState<Video[]>([]);
+  const followsKey=followedArtists.map(item=>item.key).join('|');
   const followFetchKey = useRef('');
   useEffect(() => {
     const key = followedArtists.map((item) => item.key).join('|');
@@ -927,18 +900,19 @@ export default function App() {
       if (active) setFollowedUploads(results.flat());
     })();
     return () => { active = false; };
-  }, [followedArtists]);
+  }, [followsKey]);
 
   function toggleFollowCurrentArtist() {
     if (!artistData?.channel_url) return;
     const channelUrl = artistData.channel_url;
-    setFollowedArtists((items) => toggleFollowedArtist(items, {
+    const id=channelKeyOf({channel_url:channelUrl});
+    taste.change('follow:'+id, followedArtists.some(i=>i.key===id)?null:{
       key: channelKeyOf({ channel_url: channelUrl }),
       name: artistData.name,
       channel_url: channelUrl,
       avatar_url: artistData.avatar_url || undefined,
       followedAt: Date.now(),
-    }));
+    });
   }
   useEffect(() => {
     queueRef.current = queue;
@@ -966,6 +940,8 @@ export default function App() {
     }
     playlistContext.current = context ?? (page === 'My playlist' ? selectedListId ?? undefined : undefined);
     const selected = items[Math.max(0, Math.min(items.length - 1, index))];
+    queueRef.current=items;
+    currentRef.current=selected;
     setQueue(items);
     setRecentVideos((recent) => [selected.video, ...recent.filter((v) => v.id !== selected.video.id)].slice(0, 20));
     select(selected);
@@ -1003,6 +979,8 @@ export default function App() {
 
   function step(direction: number, automatic = false) {
     if (room.inRoom && !room.isHost && !automatic) return;
+    if(!automatic && direction>0 && !room.inRoom && current && !playerError &&
+      queueRef.current.findIndex(item=>item.key===current.key)<queueRef.current.length-1) skipKey.current=current.key;
     const effectiveRepeat = room.inRoom ? 0 : repeat;
     if (isNative) {
       if (!automatic) nativeControl(direction > 0 ? 'next' : 'prev');
@@ -1027,7 +1005,7 @@ export default function App() {
       const seed = radioSeed ? last?.video : current.video;
       if (seed) {
         pendingAdvance.current = true;
-        if (!radioSeed) setRadioSeed(current.video.id);
+
         radioSeeds.current.clear();
         loadRadio(seed);
       }
@@ -1087,9 +1065,9 @@ export default function App() {
         if (state.ended && !nativeEndedRef.current) {
           nativeEndedRef.current = true;
           const seedVideo = currentRef.current?.video;
-          if (autoplayRef.current && !roomActiveRef.current && seedVideo) {
+          if ((autoplayRef.current||radioActive.current) && !roomActiveRef.current && seedVideo) {
             pendingAdvance.current = true;
-            setRadioSeed(seedVideo.id);
+            if (radioRequest.current) return;
             radioSeeds.current.clear();
             loadRadio(seedVideo);
           }
@@ -1224,8 +1202,11 @@ export default function App() {
       else room.addSongs(list);
       return;
     }
-    if (radioSeed) stopRadio();
-    const items = (random ? weightedShuffle(list, tasteWeightOf) : list).map(entry);
+    stopRadio();
+    setSmart(false);
+    const original=list.map(entry);
+    originalOrder.current=original.map(i=>i.key);
+    const items = random ? shuffled(original) : original;
     if (!items.length) return;
     toggleShuffle(random);
     playEntries(items, 0);
@@ -1236,16 +1217,26 @@ export default function App() {
       setActionMessage(room.isHost ? 'Shuffle is off while listening together' : `Following ${room.hostName || 'the host'} — they control playback`);
       return;
     }
-    if (!shuffle) {
-      const index = queue.findIndex((item) => item.key === current?.key);
-      const ordered = [
-        ...queue.slice(0, Math.max(0, index) + 1),
-        ...weightedShuffle(queue.slice(Math.max(0, index) + 1), (row) => tasteWeightOf(row.video)),
-      ];
-      setQueue(ordered);
-      if (isNative && current) nativePlayQueue(ordered, Math.max(0, index), time * 1000);
+    const index=queue.findIndex(i=>i.key===current?.key);
+    const past=queue.slice(0,index+1);
+    const remaining=queue.slice(index+1);
+    if(!shuffle){
+      originalOrder.current=queue.map(i=>i.key);
+      const bag=shuffled(remaining.filter(i=>!i.manual&&!i.recommended));
+      replaceUpcoming([...past,...remaining.map(i=>i.manual||i.recommended?i:bag.pop()!)]);
+      toggleShuffle(true);
+      setActionMessage('Shuffle on');
+    }else if(!smart&&options.smart){
+      setSmart(true);
+      setActionMessage('Smart Shuffle · a discovery every '+options.interval+' songs');
+    }else{
+      const order=new Map(originalOrder.current.map((id,n)=>[id,n]));
+      const clean=remaining.filter(i=>i.origin!=='smart');
+      const sorted=clean.filter(i=>!i.manual&&!i.recommended).sort((a,b)=>(order.get(a.key)??Infinity)-(order.get(b.key)??Infinity));
+      replaceUpcoming([...past,...clean.map(i=>i.manual||i.recommended?i:sorted.shift()!)]);
+      toggleShuffle(false);setSmart(false);
+      setActionMessage('Shuffle off');
     }
-    toggleShuffle(!shuffle);
   }
 
   function playVideo(item: Video, list: Video[], position?: number) {
@@ -1253,14 +1244,17 @@ export default function App() {
       room.addSongs([item], { jumpWhenHost: true, jumpToVideoId: item.id });
       return;
     }
-    if (radioSeed) stopRadio();
+    stopRadio();
+    if(current?.video.id===item.id)taste.signal(item,'replay');
+    if(page==='Search')taste.signal(item,'search');
     const items = list.map(entry);
+    originalOrder.current=items.map(i=>i.key);
     const selected =
       (position === undefined ? undefined : items[position]) ??
       items.find((row) => row.video.id === item.id) ??
       entry(item);
     const ordered = shuffle
-      ? [selected, ...weightedShuffle(items.filter((row) => row.key !== selected.key), (row) => tasteWeightOf(row.video))]
+      ? [selected, ...shuffled(items.filter((row) => row.key !== selected.key))]
       : items.length
         ? items
         : [selected];
@@ -1562,6 +1556,89 @@ export default function App() {
   }
   const currentQueueIndex = queue.findIndex(row => row.key === current?.key);
   const playlistQueue = page === 'Playlist' ? playlistTracks : page === 'My playlist' ? listTracks : [];
+  const focusedList=React.useMemo(()=>{
+    if(page!=='My playlist'||!selectedList||!options.suggestions)return [];
+    const lookup=new Map(videos.map(v=>[v.id,v]));
+    return selectedList.ids.map(id=>lookup.get(id)).filter((v):v is Video=>!!v);
+  },[selectedList,videos,page,options.suggestions]);
+  const smartContext=React.useMemo(()=>smart&&!room.inRoom?queue.filter(i=>!i.recommended&&!i.manual).map(i=>i.video):[],[queue,smart,room.inRoom]);
+  const stalled=Boolean(current && (playerError || (playing && buffered>0 && buffered-time<8 && duration-time>9)));
+  const discovery=useDiscovery(taste,videos,likes,playlists,followedUploads,
+    smartContext.length?smartContext:focusedList,stalled,refresh,page==='Home');
+  const {model,pool}=discovery;
+  const suggested=React.useMemo(()=>focusedList.length?rank(model,pool,focusedList,'playlist',6,focusedList,refresh):[],
+    [model,pool,focusedList,refresh]);
+
+  const discoveryRef=useRef(discovery);
+  discoveryRef.current=discovery;
+  upcomingRef.current=(seed:Video)=>{
+    if(room.inRoom||repeat||radioRequest.current||radioSeeds.current.has(seed.id)||(!radioActive.current&&!autoplay))return;
+    const manual=radioActive.current;
+    const token=new AbortController();
+    radioRequest.current=token;
+    radioSeeds.current.add(seed.id);
+    setRadioLoading(true);
+    const context=manual?[queue.find(e=>e.video.id===radioSeed)?.video||seed,seed]:
+      queue.slice(Math.max(0,currentQueueIndex-2),currentQueueIndex+1).map(i=>i.video);
+    const incoming:Suggestion[]=[];
+    const extend=()=>{
+      if(token.signal.aborted||roomActiveRef.current||(!manual&&!autoplayRef.current))return;
+      const latest=discoveryRef.current;
+      const before=queueRef.current;
+      const picks=rank(latest.model,[...incoming,...latest.pool],context.length?context:[seed],manual?'radio':'autoplay',12,before.map(i=>i.video));
+      if(!picks.length)return;
+      const at=currentRef.current;
+      if(!at)return;
+      const additions=picks.map(({video,reason}):Entry=>({...entry(video),recommended:true,origin:manual?'radio':'autoplay',reason}));
+      const next=[...before,...additions];
+      queueRef.current=next;
+      if(isNative&&!pendingAdvance.current)nativeUpcoming(next,at.key);
+      setQueue(next);
+    };
+    extend();
+    void discover(seed,token.signal,rows=>{
+      if(token.signal.aborted)return;
+      incoming.push(...rows);
+      discoveryRef.current.publish(rows);
+    },model.links.get(artistKey(seed))||new Set(),manual?musicRadio:true).finally(()=>{
+      if(token.signal.aborted)return;
+      radioRequest.current=null;
+      setRadioLoading(false);
+      const before=queueRef.current;
+      if (!before.some(item => item.origin === (manual ? 'radio' : 'autoplay') &&
+        before.indexOf(item) > before.findIndex(e => e.key === currentRef.current?.key))) extend();
+      if(before===queueRef.current && pendingAdvance.current){
+        pendingAdvance.current=false;
+        setActionMessage('No more matching songs available.');
+      }
+    });
+  };
+  useEffect(()=>{
+    if(room.inRoom||!current||currentQueueIndex<0||stalled||repeat||!playing)return;
+    if(!radioSeed&&!autoplay)return;
+    const ahead=queue.length-1-currentQueueIndex;
+    if(ahead>(radioSeed?3:1))return;
+    const seed=queue.at(-1)?.video;
+    if(seed)loadRadio(seed);
+  },[queue,currentQueueIndex,current,room.inRoom,playing,stalled,repeat,autoplay,radioSeed]);
+  useEffect(()=>{
+    if(room.inRoom||!current||currentQueueIndex<0)return;
+    if(!options.smart&&smart)setSmart(false);
+    if((!options.radio&&radioSeed)||(!autoplay&&!radioSeed)||repeat)stopRadio();
+    const remaining=queue.filter((e,i)=>i<=currentQueueIndex||!e.recommended||e.manual||
+      (allowed(e.video,taste.profile) && (e.origin==='smart'?smart&&options.smart:
+        e.origin==='autoplay'?autoplay&&!repeat:!!radioSeed&&options.radio&&!repeat)));
+    if(smart&&options.smart&&smartContext.length){
+      const choices=rank(model,pool,smartContext,'playlist',Math.min(60,Math.ceil(smartContext.length/options.interval)),queue.map(e=>e.video));
+      const next=smartQueue(remaining,current.key,choices,options.interval,uuid);
+      if(next.length!==queue.length||next.some((e,i)=>e!==queue[i]))replaceUpcoming(next);
+    }else if(remaining.length!==queue.length)replaceUpcoming(remaining);
+  },[smart,queue,currentQueueIndex,room.inRoom,options,model,pool,repeat,radioSeed]);
+  useEffect(()=>{
+    if(current && /unavailable|not found|removed|not available/i.test(playerError))
+      taste.signal(current.video,'failed',current.key+'error');
+  },[current?.key,playerError]);
+
   const shown =
     page === 'My playlist'
       ? listTracks
@@ -1725,9 +1802,11 @@ export default function App() {
       room.addSongs([item]);
       return;
     }
-    const row = entry(item);
-    setQueue((items) => [...items, row]);
-    if (isNative && current) nativeEnqueue([row]);
+    const row = {...entry(item),manual:true};
+    const boundary=queue.findIndex((i,n)=>n>currentQueueIndex && i.origin==='autoplay');
+    const next=[...queue];
+    next.splice(boundary<0?queue.length:boundary,0,row);
+    replaceUpcoming(next);
     setActionMessage('Added to queue');
   }
 
@@ -1736,13 +1815,41 @@ export default function App() {
       room.addSongs([item]);
       return;
     }
-    const row = entry(item);
+    const row = {...entry(item),manual:true};
     const index = queue.findIndex((entry) => entry.key === current?.key);
     const at = index >= 0 ? index + 1 : queue.length;
     const next = [...queue.slice(0, at), row, ...queue.slice(at)];
-    setQueue(next);
-    if (isNative && current && index >= 0) nativePlayQueue(next, index, time * 1000);
+    replaceUpcoming(next);
     setActionMessage('Playing next');
+  }
+
+  function playPicks(s:{items:Suggestion[]},index:number){
+    setCollection(undefined);
+    const rows=s.items.map(i=>({...entry(i.video),reason:i.reason}));
+    if(!rows[index])return;
+    stopRadio();setSmart(false);toggleShuffle(false);
+    if(room.inRoom){room.addSongs([rows[index].video]);return;}
+    taste.signal(rows[index].video,'shown');
+    playEntries(rows,index);
+  }
+  function pickLine(item:Suggestion,index:number,items:Suggestion[],add=false){
+    const v=item.video;
+    return <div key={v.id} className="taste-line">
+      <Cover src={v.thumbnail_url} className="row-art"/>
+      <button className="taste-title" type="button" onClick={()=>playPicks({items},index)}>
+        <strong>{v.title}</strong><small>{v.author_name}</small>
+      </button>
+      <button type="button" className="icon-button" aria-label={'Options for '+v.title} onClick={()=>{setCollection(undefined);setWhy(item);}}>•••</button>
+      <button type="button" className="icon-button" aria-label={'Add '+v.title+' to playlist'} onClick={()=>{
+        if(add&&selectedList&&!selectedList.source){
+          saveVideo(v);
+          setPlaylists(old=>old.map(l=>l.id===selectedList.id&&!l.ids.includes(v.id)?withPlaylistIds(l,[...l.ids,v.id],Date.now()):l));
+          setActionMessage('Added to '+selectedList.name);
+        }else{
+          setCollection(undefined);setDestination(playlists.find(p=>!p.source)?.id||'');setDestinationName('');setPick(v);
+        }
+      }}><Icon name="plus" size={19}/></button>
+    </div>;
   }
 
   function pageRow(item: Video, index: number, list: Video[], inPlaylist = false) {
@@ -1831,8 +1938,8 @@ export default function App() {
           : `Following ${room.hostName || 'the host'}`}</p>
       )}
       <div className="controls">
-        <button type="button" className={'icon-button' + (shuffle ? ' is-active' : '')} aria-label={shuffle ? 'Turn shuffle off' : 'Turn shuffle on'}
-          aria-pressed={shuffle} disabled={room.inRoom} onClick={changeShuffle}><Icon name="shuffle" size={18} /></button>
+        <button type="button" className={'icon-button' + (shuffle ? ' is-active' : '')} aria-label={smart?'Smart Shuffle on · turn off':shuffle?(options.smart?'Enable Smart Shuffle':'Turn shuffle off'):'Turn shuffle on'}
+          aria-pressed={shuffle} disabled={room.inRoom} onClick={changeShuffle}><Icon name="shuffle" size={18} />{smart&&<span className="smart-spark">✦</span>}</button>
         <button type="button" className="icon-button" aria-label="Previous track" disabled={!video || (room.inRoom && !room.isHost)}
           onClick={() => (time > 3 ? player.current?.seekTo(0, true) : step(-1))}><Icon name="prev" size={20} /></button>
         <button type="button" className="play" aria-label={room.inRoom && !room.isHost
@@ -1841,7 +1948,7 @@ export default function App() {
           disabled={!video || Boolean(isNative && !nativeReady)}
           onClick={() => {
             if (room.inRoom && !room.isHost) room.togglePersonalPause();
-            else if (playing) player.current?.pauseVideo?.();
+            else if (playing) { pendingAdvance.current=false; player.current?.pauseVideo?.(); }
             else player.current?.playVideo?.();
           }}>
           <Icon name={playing ? 'pause' : 'play'} size={19} />
@@ -1880,13 +1987,28 @@ export default function App() {
         </div>
       </Modal>
 
+      <Modal open={!!collection} title={collection?.title||'Discover'} onClose={()=>setCollection(undefined)}>
+        {collection?.items.map((item,i)=>pickLine(item,i,collection.items))}
+      </Modal>
+      <Modal open={!!why} title={why?.video.title||'Recommendation'} description={why?.video.author_name} onClose={()=>setWhy(undefined)}>
+        {why&&<div className="modal-stack">
+          <strong>Why this song?</strong><p className="taste-why">{why.reason||'Based on this listening session'}</p>
+          <button className="menu-item" onClick={()=>{taste.signal(why.video,'more');setWhy(undefined);setActionMessage('We’ll suggest more like this');}}>More like this</button>
+          <button className="menu-item" onClick={()=>{playNext(why.video);setWhy(undefined);}}>Play next</button>
+          <button className="menu-item" onClick={()=>{saveVideo(why.video);setWhy(undefined);setActionMessage('Saved to your library');}}>Save to library</button>
+          <button className="menu-item" onClick={()=>{setDestination(playlists.find(l=>!l.source)?.id||'');setDestinationName('');setPick(why.video);setWhy(undefined);}}>Add to playlist</button>
+          {why.video.channel_url&&<button className="menu-item" onClick={()=>{goToArtist(why.video.channel_url!);setWhy(undefined);}}>Go to artist</button>}
+          <button className="menu-item" onClick={()=>{taste.change('song:'+recording(why.video),why.video.title);setWhy(undefined);}}>Not interested</button>
+          <button className="menu-item" onClick={()=>{taste.change('artist:'+artistKey(why.video),artist(why.video));setWhy(undefined);}}>Don't recommend {artist(why.video)}</button>
+        </div>}
+      </Modal>
       <Modal open={Boolean(blockTarget)} onClose={() => setBlockTarget(undefined)} title="Recommendation preferences"
         description={blockTarget ? blockTarget.title : undefined}>
         <p className="modal-copy">Hide this from search and future radio suggestions. Your saved playlists stay editable.</p>
         <div className="modal-stack">
           <button type="button" className="menu-item" onClick={() => {
             if (!blockTarget) return;
-            setBlockedVideos((items) => ({ ...items, [blockTarget.id]: blockTarget.title }));
+            taste.change('block:'+blockTarget.id,blockTarget.title);
             setMatches((items) => items.filter((item) => item.id !== blockTarget.id));
             setBlockTarget(undefined);
             setActionMessage('Video hidden from recommendations');
@@ -1894,7 +2016,7 @@ export default function App() {
           <button type="button" className="menu-item" disabled={!blockTarget || !channelKey(blockTarget)} onClick={() => {
             if (!blockTarget) return;
             const key = channelKey(blockTarget);
-            setBlockedChannels((items) => ({ ...items, [key]: blockTarget.author_name }));
+            taste.change('channel:'+key,blockTarget.author_name);
             setMatches((items) => items.filter((item) => channelKey(item) !== key));
             setBlockTarget(undefined);
             setActionMessage('Channel hidden from recommendations');
@@ -2171,27 +2293,14 @@ export default function App() {
                 </div>
               )}
 
-              {dailyMix.length >= 3 && (
+              {options.home && <DiscoveryShelves shelves={discovery.shelves} open={setCollection} play={playPicks} details={setWhy}/>}
+              {options.home && discovery.loading && !discovery.shelves.length && <p role="status" className="settings-empty">Finding music for you…</p>}
+              {options.home && !discovery.shelves.some(s=>s.title.startsWith('Daily Mix')) && dailyMix.length >= 3 && (
                 <section className="shelf">
                   <div className="shelf-head"><h2>Daily Mix</h2><button type="button" className="text-link" onClick={() => playPlaylist(dailyMix, false)}>Play all</button></div>
                   <div className="shelf-grid">
                     {dailyMix.slice(0, 8).map((item) => (
                       <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, dailyMix)}>
-                        <Cover src={item.thumbnail_url} className="media-art" />
-                        <strong>{item.title}</strong><small>{item.author_name}</small>
-                        <span className="card-play"><Icon name="play" size={18} /></span>
-                      </button>
-                    ))}
-                  </div>
-                </section>
-              )}
-
-              {followedUploads.length > 0 && (
-                <section className="shelf">
-                  <div className="shelf-head"><h2>New from artists you follow</h2></div>
-                  <div className="shelf-grid">
-                    {followedUploads.slice(0, 8).map((item) => (
-                      <button type="button" key={item.id} className="media-card" onClick={() => playVideo(item, followedUploads)}>
                         <Cover src={item.thumbnail_url} className="media-art" />
                         <strong>{item.title}</strong><small>{item.author_name}</small>
                         <span className="card-play"><Icon name="play" size={18} /></span>
@@ -2723,6 +2832,12 @@ export default function App() {
                   <p>{listQuery ? 'Try a different search.' : 'Use a song\'s More menu to add it to this playlist.'}</p>
                 </div>
               )}
+              {options.suggestions && !editingTracks && !listQuery && selectedList.ids.length>0 && <section className="shelf">
+                <div className="shelf-head"><h2>Recommended for this playlist</h2>
+                  <button className="text-link" onClick={()=>refreshPicks(n=>n+1)}>Refresh</button></div>
+                {suggested.map((item,i)=>pickLine(item,i,suggested,true))}
+                {!suggested.length&&<p className="settings-empty" role="status">{discovery.loading?'Looking for songs…':'No fresh matches yet.'}</p>}
+              </section>}
             </div>
           )}
 
@@ -2783,14 +2898,15 @@ export default function App() {
                 <h1>Queue</h1>
                 {room.inRoom && <span className="room-queue-note">Shared room queue — manage it in <button type="button" className="text-link" onClick={() => navigate('Together')}>Together</button></span>}
                 {!room.inRoom && queue.length > 0 && <button type="button" className="secondary" onClick={() => {
-                  setQueue([]);
+                  stopRadio();setSmart(false);
+                  replaceUpcoming(current?queue.slice(0,currentQueueIndex+1):[]);
                   setActionMessage('Queue cleared');
-                }}>Clear queue</button>}
+                }}>Clear upcoming</button>}
               </div>
               {radioSeed && (
                 <div className="radio-note">
                   <span><Icon name="radio" size={17} /> Radio is on{radioLoading ? ' · loading more…' : ''}</span>
-                  <button type="button" className="text-link" onClick={stopRadio}>Stop radio</button>
+                  <button type="button" className="text-link" onClick={()=>{stopRadio();radioSeeds.current.add(queue.at(-1)?.video.id||'');}}>Stop radio</button>
                 </div>
               )}
               {queue.length ? queue.map((item, index) => (
@@ -2808,12 +2924,12 @@ export default function App() {
                       <span className="row-copy"><strong>{item.video.title}</strong><small>{item.video.author_name}</small></span>
                     </button>
                     <div className="queue-actions">
+                      {(item.reason||item.recommended)&&<button className="icon-button taste-mark" aria-label="Why this song?" onClick={()=>setWhy({video:item.video,via:'related',reason:item.reason})}>✦</button>}
                       {editableQueue && !room.inRoom && index > currentQueueIndex && dragHandle('queue', index, (from, to) => {
                         if (from === to || to <= currentQueueIndex) return;
                         const ordered = [...queue];
                         ordered.splice(to, 0, ...ordered.splice(from, 1));
-                        if (isNative && current) nativeEditQueue(item.key, to - from);
-                        setQueue(ordered);
+                        replaceUpcoming(ordered);
                       })}
                       {editableQueue && !room.inRoom && index > currentQueueIndex && [-1, 1].map((direction) => (
                         <button type="button" className="icon-button" key={direction}
@@ -2823,15 +2939,14 @@ export default function App() {
                           onClick={() => {
                             const ordered = [...queue];
                             ordered.splice(index + direction, 0, ...ordered.splice(index, 1));
-                            if (isNative && current) nativeEditQueue(item.key, direction);
-                            setQueue(ordered);
+                            replaceUpcoming(ordered);
                           }}><Icon name="chevron-down" size={16} className={direction < 0 ? 'flip-y' : ''} /></button>
                       ))}
                       {editableQueue && !room.inRoom && index > currentQueueIndex && (
                         <button type="button" className="icon-button" aria-label="Remove from queue"
                           onClick={() => {
-                            if (isNative && current) nativeEditQueue(item.key, 0);
-                            setQueue((list) => list.filter((row) => row.key !== item.key));
+                            if(item.recommended)taste.signal(item.video,'shown');
+                            replaceUpcoming(queue.filter(row=>row.key!==item.key));
                             setActionMessage('Removed from queue');
                           }}><Icon name="close" size={16} /></button>
                       )}
@@ -2960,7 +3075,7 @@ export default function App() {
                 {isNative && <div className="setting-row"><span>Mute<small>Keep the current volume for later.</small></span>
                   <button type="button" className="secondary" aria-pressed={volume === 0} onClick={toggleMute}>{volume === 0 ? 'Unmute' : 'Mute'}</button></div>}
                 <label className="setting-row"><span>Autoplay similar songs<small>Keep related music playing when the queue ends.</small></span>
-                  <input type="checkbox" checked={autoplay} onChange={(event) => setAutoplay(event.target.checked)} /></label>
+                  <input type="checkbox" checked={autoplay} onChange={(event) => taste.option('autoplay',event.target.checked)} /></label>
                 <label className="setting-row"><span>Sleep timer{sleepEndAt ? <small>Pauses at {new Date(sleepEndAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</small> : <small>Pause playback after a while.</small>}</span>
                   <select aria-label="Sleep timer" value={sleepMinutes} onChange={(event) => {
                     const minutes = +event.target.value;
@@ -3005,23 +3120,20 @@ export default function App() {
                     setMusicSearch(event.target.value === 'music'); searchRequest.current++; setMatches([]); setSearchStatus('');
                   }}><option value="music">Music only</option><option value="all">All videos</option></select></label>
                 <label className="setting-row"><span>Music-only radio<small>Use song-catalog results from the seed artist.</small></span>
-                  <input type="checkbox" checked={musicRadio} onChange={(event) => { setMusicRadio(event.target.checked); stopRadio(); }} /></label>
+                  <input type="checkbox" checked={musicRadio} onChange={(event) => { taste.option('musicOnly',event.target.checked); stopRadio(); }} /></label>
               </section>
 
+              <DiscoverySettings taste={taste}/>
               <section className="settings-card">
                 <h2>Blocked videos and channels</h2>
                 {!Object.keys(blockedVideos).length && !Object.keys(blockedChannels).length && <p className="settings-empty">Nothing blocked. Use a song's More menu to hide recommendations.</p>}
                 {Object.entries(blockedVideos).map(([id, title]) => (
                   <div className="setting-row" key={id}><span>{title}<small>Video</small></span>
-                    <button type="button" className="secondary" onClick={() => setBlockedVideos((items) => {
-                      const next = { ...items }; delete next[id]; return next;
-                    })}>Unblock</button></div>
+                    <button type="button" className="secondary" onClick={() => taste.change('block:'+id,null)}>Unblock</button></div>
                 ))}
                 {Object.entries(blockedChannels).map(([id, title]) => (
                   <div className="setting-row" key={id}><span>{title}<small>Channel</small></span>
-                    <button type="button" className="secondary" onClick={() => setBlockedChannels((items) => {
-                      const next = { ...items }; delete next[id]; return next;
-                    })}>Unblock</button></div>
+                    <button type="button" className="secondary" onClick={() => taste.change('channel:'+id,null)}>Unblock</button></div>
                 ))}
               </section>
 
@@ -3079,7 +3191,7 @@ export default function App() {
                       <div><strong>{syncSession.user.email}</strong><small>{syncStatus || 'Ready to sync'}</small></div>
                     </div>
                     <div className="sync-actions">
-                      <button type="button" className="primary" onClick={() => pushNow()}><Icon name="repeat" size={16} /> Sync now</button>
+                      <button type="button" className="primary" onClick={() => { taste.sync(); void pushNow(); }}><Icon name="repeat" size={16} /> Sync now</button>
                       <button type="button" className="secondary" onClick={async () => {
                         await signOut();
                         setSyncSession(null);

@@ -13,8 +13,8 @@ android { compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetC
         applicationId = "com.spotitube"
         minSdk = 24
         targetSdk = 35
-        versionCode = 46
-        versionName = "0.46"
+        versionCode = 47
+        versionName = "0.47"
     }
 }
 dependencies {

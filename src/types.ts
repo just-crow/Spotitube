@@ -8,7 +8,7 @@ export type Video = {
   duration?: number;
 };
 
-export type Entry = { key: string; video: Video; recommended?: boolean };
+export type Entry = { key: string; video: Video; recommended?: boolean; origin?: 'smart'|'radio'|'autoplay'; manual?: boolean; reason?: string };
 
 export type PlaylistEntry = { key: string; videoId: string; addedAt?: number };
 export type Playlist = { id: string; name: string; ids: string[]; entries?: PlaylistEntry[]; source?: string; refreshedAt?: number; updatedAt?: number };

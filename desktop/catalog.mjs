@@ -93,6 +93,13 @@ export class Catalog {
     }));
     return videos;
   }
+  async related(id) {
+    if (!validId(id)) throw new Error('Invalid video.');
+    const url = 'https://www.youtube.com/playlist?list=RD' + id;
+    const result = await this.run(['--flat-playlist', '--skip-download', '--playlist-end', '20',
+      '--dump-single-json', '--', url], { timeout: 12000 });
+    return (result.entries || []).filter(item => validId(item.id) && item.id !== id).map(video);
+  }
   async playlist(id) {
     if (typeof id !== 'string' || !/^[\w-]{10,100}$/.test(id)) throw new Error('Invalid playlist link.');
     const data = await this.run(['--flat-playlist', '--dump-single-json', '--', `https://www.youtube.com/playlist?list=${id}`], { timeout: 180000 });

@@ -188,6 +188,15 @@ export function createDesktopBridge(api: DesktopAPI) {
       if (navigator.mediaSession && items[index]) navigator.mediaSession.metadata = new MediaMetadata({ title: items[index].title, artist: items[index].author_name });
       void load(index, positionMs / 1000);
     },
+    updateQueue(json:string, current:string) {
+      if (items[index]?.key!==current) return;
+      const next:Item[]=JSON.parse(json);
+      const at=next.findIndex(i=>i.key===current);
+      if(at<0)return;
+      const old=upcoming()?.key;
+      items=next; index=at;
+      if(old!==upcoming()?.key){resetPreload();preload();}
+    },
     enqueue(json: string) { items.push(...JSON.parse(json)); resetPreload(); preload(); },
     editQueue(key: string, direction: number) {
       const at = items.findIndex(item => item.key === key); if (at <= index) return;

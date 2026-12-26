@@ -12,6 +12,7 @@ import { createDesktopBridge, desktopAPI } from './desktop';
 type AndroidBridge = {
   state(): string;
   playQueue(json: string, startIndex: number, startPositionMs: number): void;
+  updateQueue?(json:string, current:string):void;
   enqueue(json: string): void;
   setRepeat(mode: number): void;
   control(action: string, value?: number): void;
@@ -193,6 +194,20 @@ export async function spotifyPlaylistHtml(id: string): Promise<string> {
   throw new Error('Could not open the Spotify playlist. Check that it is public.');
 }
 
+// Share the negative request namespace with imports. These replies never
+// reach interactive search or the queue-mutating Radio listener.
+export async function discoverySearch(query: string): Promise<Video[]> {
+  if (desktopAPI) return desktopAPI.invoke('search',{query, musicOnly:true});
+  if (!isNative) return webSearch(query);
+  const result = await importReply<SearchEvent>('spotitube-search', n=>nativeSearch(query,n,true));
+  return result.videos || [];
+}
+export async function discoveryRelated(seed:Video):Promise<Video[]> {
+  if (desktopAPI) return desktopAPI.invoke('related', { id: seed.id });
+  const result=await importReply<RadioEvent>('spotitube-radio',n=>requestRadio(seed,n,false));
+  return result.videos || [];
+}
+
 export async function searchImportTrack(query: string): Promise<Video[]> {
   if (desktopAPI) return desktopAPI.invoke('search', { query, musicOnly: false });
   if (!isNative) return webSearch(query);
@@ -288,6 +303,10 @@ export function nativePlayQueue(items: Entry[], startIndex: number, startPositio
   };
   if (androidBridge) return androidBridge.playQueue(JSON.stringify(args.items), args.startIndex, args.positionMs);
   iosBridge?.postMessage({ method: 'playQueue', args });
+}
+
+export function nativeUpcoming(items: Entry[], current: string) {
+  androidBridge?.updateQueue?.(JSON.stringify(queuePayload(items)), current);
 }
 
 export function nativeEnqueue(items: Entry[]): void {

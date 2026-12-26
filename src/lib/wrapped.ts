@@ -1,5 +1,5 @@
 import type { Playlist, Video } from '../types';
-import { read } from './storage';
+import { read, scoped } from './storage';
 
 /**
  * Spotitube Wrapped ledger.
@@ -208,7 +208,7 @@ function ensureArtist(year: WrappedYear, name: string, video?: Video): WrappedAr
 /** Read the ledger, running one-time migration and keeping only recent years. */
 export function loadLedger(): WrappedLedger {
   const raw = (() => {
-    try { return localStorage.getItem(WRAPPED_KEY) || ''; } catch { return ''; }
+    try { return localStorage.getItem(scoped(WRAPPED_KEY)) || ''; } catch { return ''; }
   })();
   if (cached && raw === cachedRaw) return cached;
   let ledger: WrappedLedger;
@@ -239,7 +239,7 @@ function persist(ledger: WrappedLedger) {
   cached = trimmed;
   try {
     const value = JSON.stringify(trimmed);
-    localStorage.setItem(WRAPPED_KEY, value);
+    localStorage.setItem(scoped(WRAPPED_KEY), value);
     cachedRaw = value;
   } catch {
     // Storage full: keep playing, just skip persisting this batch.

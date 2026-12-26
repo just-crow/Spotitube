@@ -34,16 +34,11 @@ public final class MainActivity extends Activity {
     private static final int MUSIC = android.media.AudioManager.STREAM_MUSIC;
     private final Object queueLock = new Object();
     private final java.util.List<QueueItem> queueMeta = new java.util.ArrayList<>();
-    private final ConcurrentHashMap<Integer, MediaItem> resolved = new ConcurrentHashMap<>();
-    private volatile int startBase = 0;
     private volatile int currentQueueIndex = 0;
-    private volatile boolean absoluteAnchored = false;
-    private volatile boolean prepared = false;
     private boolean wantsPlayback;
     private float desiredRate = 1f;
     private volatile boolean notificationRequested;
     private volatile long startPositionMs = 0;
-    private int anchoredSize = 0;
     private int resolveGeneration = 0;
     private final java.util.Set<String> retryIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private boolean retryInFlight;
@@ -68,17 +63,6 @@ public final class MainActivity extends Activity {
         return new MediaItem.Builder().setUri(uri).setMediaId(key)
             .setMediaMetadata(new MediaMetadata.Builder().setTitle(title).setArtist(artist).build())
             .build();
-    }
-
-    private MediaItem unresolvedItem(QueueItem item) {
-        // A URL that always fails fast: playback surfaces like a resolve failure.
-        return buildMediaItem(item.key, "https://spotitube.local/unavailable", item.title, item.artist);
-    }
-
-    private String resolveOne(QueueItem item) throws Exception {
-        File offline = OfflineStore.fileFor(this, item.id);
-        if (offline != null) return offline.toURI().toString();
-        return NewPipeAudioResolver.resolve(item.id);
     }
 
     private android.media.AudioManager audioManager() {
@@ -137,7 +121,6 @@ public final class MainActivity extends Activity {
                 state.put("loading", resolving || (controller != null && controller.getPlaybackState() == Player.STATE_BUFFERING));
                 state.put("buffered", controller == null ? 0 : controller.getBufferedPosition() / 1000.0);
                 state.put("preparing", resolving);
-                state.put("editableQueue", absoluteAnchored && controller != null && controller.getMediaItemCount() == queueMeta.size());
                 synchronized (queueLock) {
                     state.put("index", currentQueueIndex);
                     state.put("count", queueMeta.size());
@@ -263,6 +246,17 @@ public final class MainActivity extends Activity {
                             }
                         }
                         resolving = false;
+                        if (queueMeta.size() > 200) handler.post(() -> {
+                            if (controller == null || !key.equals(currentKey())) return;
+                            int cursor = currentQueueIndex - windowFrom;
+                            if ((cursor < 12 && windowFrom > 0) ||
+                                    (cursor > 165 && windowFrom + 200 < queueMeta.size())) updateWindow(false);
+                            if (repeatModeValue == 1 && currentQueueIndex == queueMeta.size()-1 && windowFrom > 0
+                                    && controller.getMediaItemCount() == 200) {
+                                QueueItem first = queueMeta.get(0);
+                                controller.addMediaItem(buildMediaItem(first.key, "spotitube-stream://" + first.id, first.title, first.artist));
+                            }
+                        });
                     }
                 });
                 web.loadUrl("https://" + HOST + "/");
@@ -271,179 +265,23 @@ public final class MainActivity extends Activity {
         handler.post(poll);
     }
 
-    private void resolveQueueIndex(int index, int gen) {
-        final QueueItem item;
-        synchronized (queueLock) {
-            if (index < 0 || index >= queueMeta.size()) return;
-            item = queueMeta.get(index);
-        }
-        queuePool.execute(() -> {
-            MediaItem media;
-            try {
-                media = buildMediaItem(item.key, resolveOne(item), item.title, item.artist);
-            } catch (Exception failure) {
-                android.util.Log.w("SpotQueue", "Could not resolve " + item.id, failure);
-                media = null;
-            }
-            MediaItem result = media != null ? media : unresolvedItem(item);
-            runOnUiThread(() -> {
-                if (gen != resolveGeneration || isDestroyed()) return;
-                resolved.put(index, result);
-                anchorQueue(gen);
-            });
-        });
-    }
-
-    /** Re-anchor the player playlist as resolving completes. UI thread only. */
-    private void anchorQueue(int gen) {
-        if (gen != resolveGeneration || controller == null) return;
-        final int size;
-        final int base;
-        synchronized (queueLock) {
-            size = queueMeta.size();
-            base = startBase;
-        }
-
-        // Everything resolved: upgrade to one absolute playlist anchored on the current track.
-        if (resolved.size() == size) {
-            if (!absoluteAnchored || anchoredSize != size) {
-                java.util.List<MediaItem> all = new java.util.ArrayList<>(size);
-                for (int i = 0; i < size; i++) all.add(resolved.get(i));
-                int window = Math.max(0, Math.min(size - 1, currentQueueIndex));
-                if (!prepared) {
-                    controller.setMediaItems(all, window, startPositionMs);
-                } else {
-                    int offset = absoluteAnchored ? 0 : base;
-                    int existingEnd = offset + controller.getMediaItemCount();
-                    if (existingEnd < size) controller.addMediaItems(all.subList(existingEnd, size));
-                    if (offset > 0) controller.addMediaItems(0, all.subList(0, offset));
-                }
-                absoluteAnchored = true;
-                anchoredSize = size;
-                if (!prepared) {
-                    prepared = true;
-                    startPositionMs = 0;
-                    controller.prepare();
-                    controller.setPlayWhenReady(wantsPlayback);
-                }
-                resolving = false;
-                applyRepeat();
-            }
-            return;
-        }
-
-        // Progressive: contiguous run from the chosen base.
-        int end = base;
-        while (end < size && resolved.containsKey(end)) end++;
-        if (end == base) return;
-        java.util.List<MediaItem> fwd = new java.util.ArrayList<>(end - base);
-        for (int i = base; i < end; i++) fwd.add(resolved.get(i));
-        if (!prepared) {
-            controller.setMediaItems(fwd, 0, startPositionMs);
-            startPositionMs = 0;
-            controller.prepare();
-            controller.setPlayWhenReady(wantsPlayback);
-            prepared = true;
-            anchoredSize = fwd.size();
-            resolving = false;
-            applyRepeat();
-            return;
-        }
-        if (fwd.size() > anchoredSize) {
-            controller.addMediaItems(fwd.subList(anchoredSize, fwd.size()));
-            anchoredSize = fwd.size();
-            applyRepeat();
-        }
-    }
-
-    /** Rebuild the playlist from current queue metadata after a manual move/remove. Keeps the playing track and position. UI thread only. */
-    private void rebuildAfterEdit(String currentKey) {
-        if (controller == null) return;
-        final int size;
-        final int base;
-        final int currentIdx;
-        synchronized (queueLock) {
-            size = queueMeta.size();
-            base = startBase;
-            currentIdx = currentQueueIndex;
-        }
-        boolean complete = resolved.size() == size;
-        java.util.List<MediaItem> list = new java.util.ArrayList<>();
-        int window = -1;
-        if (complete) {
-            for (int i = 0; i < size; i++) list.add(resolved.get(i));
-            for (int i = 0; i < list.size(); i++) if (currentKey.equals(list.get(i).mediaId)) { window = i; break; }
-            if (window < 0) window = Math.max(0, Math.min(size - 1, currentIdx));
-        } else {
-            int end = base;
-            while (end < size && resolved.containsKey(end)) end++;
-            if (end == base) return;
-            for (int i = base; i < end; i++) list.add(resolved.get(i));
-            for (int i = 0; i < list.size(); i++) if (currentKey.equals(list.get(i).mediaId)) { window = i; break; }
-            if (window < 0) window = Math.max(0, Math.min(list.size() - 1, currentIdx - base));
-        }
-        controller.setMediaItems(list, window, controller.getCurrentPosition());
-        absoluteAnchored = complete;
-        anchoredSize = list.size();
-        if (!prepared) {
-            prepared = true;
-            startPositionMs = 0;
-            controller.prepare();
-            controller.setPlayWhenReady(wantsPlayback);
-        }
-        resolving = false;
-        applyRepeat();
-    }
-
     private int indexOfKey(String key) {
         for (int i = 0; i < queueMeta.size(); i++) if (queueMeta.get(i).key.equals(key)) return i;
         return -1;
     }
 
-    private void adjustAfterRemoval(int index) {
-        if (currentQueueIndex > index) currentQueueIndex--;
-        if (startBase > index) startBase--;
-        java.util.Map<Integer, MediaItem> copy = new java.util.HashMap<>();
-        for (var entry : resolved.entrySet()) {
-            int key = entry.getKey();
-            if (key == index) continue;
-            copy.put(key > index ? key - 1 : key, entry.getValue());
-        }
-        resolved.clear();
-        resolved.putAll(copy);
-    }
-
-    /** Move (-1/+1) or remove (0) a queued entry without disturbing playback. */
     private void editQueue(String key, int direction) {
-        if (key == null || direction < -1 || direction > 1) return;
-        final String currentKey;
-        synchronized (queueLock) {
-            currentKey = currentQueueIndex >= 0 && currentQueueIndex < queueMeta.size()
-                ? queueMeta.get(currentQueueIndex).key : null;
-        }
-        if (currentKey == null) return;
-        synchronized (queueLock) {
-            int index = indexOfKey(key);
-            if (index < 0) return;
-            if (direction == 0) {
-                queueMeta.remove(index);
-                adjustAfterRemoval(index);
-            } else {
+        runOnUiThread(() -> {
+            synchronized(queueLock) {
+                int index = indexOfKey(key);
+                if(index <= currentQueueIndex) return;
                 int target = index + direction;
-                if (target < 0 || target >= queueMeta.size()) return;
-                java.util.Collections.swap(queueMeta, index, target);
-                java.util.Map<Integer, MediaItem> copy = new java.util.HashMap<>(resolved);
-                MediaItem first = copy.remove(index);
-                MediaItem second = copy.remove(target);
-                if (first != null) copy.put(target, first);
-                if (second != null) copy.put(index, second);
-                resolved.clear();
-                resolved.putAll(copy);
-                if (currentQueueIndex == index) currentQueueIndex = target;
-                else if (currentQueueIndex == target) currentQueueIndex = index;
+                if(target <= currentQueueIndex || target >= queueMeta.size()) return;
+                QueueItem row = queueMeta.remove(index);
+                if(direction != 0) queueMeta.add(target, row);
+                updateWindow(false);
             }
-        }
-        runOnUiThread(() -> rebuildAfterEdit(currentKey));
+        });
     }
 
     private void applyRepeat() {
@@ -463,7 +301,7 @@ public final class MainActivity extends Activity {
         synchronized (queueLock) {
             if (currentQueueIndex < 0 || currentQueueIndex >= queueMeta.size()) { error = "Playback failed. Tap Retry or Next song."; resolving = false; return; }
             QueueItem item = queueMeta.get(currentQueueIndex);
-            if (!retryIds.add(item.id + "@" + currentQueueIndex)) {
+            if (!retryIds.add(item.key)) {
                 error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
                 resolving = false;
                 retryInFlight = false;
@@ -493,18 +331,17 @@ public final class MainActivity extends Activity {
                 retryInFlight = false;
                 if (controller == null || gen != resolveGeneration) return;
                 synchronized (queueLock) {
-                    if (currentQueueIndex != index) return;
+                    if (!key.equals(currentKey())) return;
                 }
                 int window;
-                synchronized (queueLock) { window = absoluteAnchored ? index : index - startBase; }
+                synchronized (queueLock) { window = currentQueueIndex - windowFrom; }
                 if (fresh == null) {
                     error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
                     resolving = false;
                     return;
                 }
-                resolved.put(index, fresh);
                 try {
-                    if (controller.getMediaItemCount() > window) {
+                    if (window >= 0 && controller.getMediaItemCount() > window) {
                         controller.replaceMediaItem(window, fresh);
                         controller.prepare();
                         controller.setPlayWhenReady(wantsPlayback);
@@ -520,31 +357,87 @@ public final class MainActivity extends Activity {
         });
     }
 
+    // Keep full entry identity in queueMeta but bound the Media3 timeline.
+    // Editing only the items either side of the playing item preserves the decoder,
+    // current position, pause intent and the already prepared next item.
+    private int windowFrom;
+    private void updateWindow(boolean initial) {
+        if (controller == null || queueMeta.isEmpty()) return;
+        int at = currentQueueIndex;
+        int total = queueMeta.size();
+        int from = Math.max(0, Math.min(at - 50, total - 200));
+        int end = Math.min(total, from + 200);
+        java.util.List<MediaItem> window = new java.util.ArrayList<>();
+        for (int i = from; i < end; i++) {
+            QueueItem item = queueMeta.get(i);
+            window.add(buildMediaItem(item.key, "spotitube-stream://" + item.id, item.title, item.artist));
+        }
+        windowFrom = from;
+        int cursor = at - from;
+        if (initial) {
+            controller.setMediaItems(window, cursor, startPositionMs);
+            startPositionMs = 0;
+            controller.prepare();
+            controller.setPlayWhenReady(wantsPlayback);
+        } else {
+            int before = controller.getCurrentMediaItemIndex();
+            int i = 1;
+            while (cursor+i < window.size() && before+i < controller.getMediaItemCount()
+                    && controller.getMediaItemAt(before+i).mediaId.equals(window.get(cursor+i).mediaId)) i++;
+            if (cursor+i != window.size() || before+i != controller.getMediaItemCount())
+                controller.replaceMediaItems(before+i, controller.getMediaItemCount(), window.subList(cursor+i, window.size()));
+            if (before != cursor) controller.replaceMediaItems(0, before, window.subList(0, cursor));
+        }
+        resolving = false;
+        applyRepeat();
+    }
+
     private final class Bridge {
+        @JavascriptInterface public void updateQueue(String json, String current) {
+            java.util.List<QueueItem> items = new java.util.ArrayList<>();
+            int found = -1;
+            try {
+                JSONArray array = new JSONArray(json);
+                for (int i = 0; i < array.length(); i++) {
+                    QueueItem item = QueueItem.fromJson(array.getJSONObject(i));
+                    if (item.id == null || !item.id.matches("[A-Za-z0-9_-]{11}")) return;
+                    if (item.key.equals(current)) found = i;
+                    items.add(item);
+                }
+            } catch (Exception invalid) { return; }
+            if (found < 0) return;
+            final int index = found;
+            runOnUiThread(() -> {
+                if (controller == null || controller.getCurrentMediaItem() == null
+                    || !controller.getCurrentMediaItem().mediaId.equals(current)) return;
+                synchronized(queueLock) {
+                    queueMeta.clear();
+                    queueMeta.addAll(items);
+                    currentQueueIndex = index;
+                    updateWindow(false);
+                }
+            });
+        }
+
         @JavascriptInterface public void playQueue(String json, int startIndex, long startPositionMsParam) {
             runOnUiThread(() -> {
                 java.util.List<QueueItem> items = new java.util.ArrayList<>();
                 try {
                     JSONArray array = new JSONArray(json);
-                    for (int i = 0; i < array.length() && items.size() < 300; i++) {
+                    for (int i = 0; i < array.length(); i++) {
                         QueueItem item = QueueItem.fromJson(array.getJSONObject(i));
                         if (item.id != null && item.id.matches("[A-Za-z0-9_-]{11}")) items.add(item);
                     }
                 } catch (Exception ignored) {}
                 if (items.isEmpty() || controller == null) return;
                 int base = Math.max(0, Math.min(items.size() - 1, startIndex));
-                int gen = ++resolveGeneration;
-                java.util.List<Integer> order = new java.util.ArrayList<>();
+                resolveGeneration++;
+                retryInFlight = false;
                 synchronized (queueLock) {
                     queueMeta.clear();
                     queueMeta.addAll(items);
-                    resolved.clear();
                     retryIds.clear();
-                    startBase = base;
                     currentQueueIndex = base;
-                    absoluteAnchored = false;
-                    prepared = false;
-                    anchoredSize = 0;
                 }
                 startPositionMs = Math.max(0, startPositionMsParam);
                 resolving = true;
@@ -552,13 +445,7 @@ public final class MainActivity extends Activity {
                 error = "";
                 controller.stop();
                 controller.clearMediaItems();
-                for (int i = base; i < items.size(); i++) order.add(i);
-                for (int i = 0; i < base; i++) order.add(i);
-                for (int i : order) {
-                    QueueItem item = queueMeta.get(i);
-                    resolved.put(i, buildMediaItem(item.key, "spotitube-stream://" + item.id, item.title, item.artist));
-                }
-                anchorQueue(gen);
+                updateWindow(true);
             });
         }
 
@@ -572,38 +459,10 @@ public final class MainActivity extends Activity {
                         if (item.id != null && item.id.matches("[A-Za-z0-9_-]{11}")) items.add(item);
                     }
                 } catch (Exception ignored) {}
-                int gen;
-                synchronized (queueLock) {
-                    int start = queueMeta.size();
-                    if (start + items.size() > 300) return;
-                    queueMeta.addAll(items);
-                    gen = resolveGeneration;
-                }
-                if (items.isEmpty()) return;
-                int size;
-                synchronized (queueLock) { size = queueMeta.size(); }
-                for (int i = size - items.size(); i < size; i++) {
-                    QueueItem item = queueMeta.get(i);
-                    resolved.put(i, buildMediaItem(item.key, "spotitube-stream://" + item.id, item.title, item.artist));
-                }
-                // Absolute-anchored playlists can simply grow at the end.
-                runOnUiThread(() -> {
-                    if (controller == null) return;
-                    if (absoluteAnchored) {
-                        for (int i = size - items.size(); i < size; i++) {
-                            if (resolved.containsKey(i) && controller.getMediaItemCount() == i) {
-                                controller.addMediaItem(resolved.get(i));
-                            }
-                        }
-                        anchoredSize = size;
-                        applyRepeat();
-                    } else {
-                        anchorQueue(gen);
-                    }
-                });
+                synchronized(queueLock) { queueMeta.addAll(items); }
+                updateWindow(false);
             });
         }
-
         @JavascriptInterface public void setRepeat(int mode) {
             runOnUiThread(() -> {
                 repeatModeValue = mode == 2 ? 2 : mode == 1 ? 1 : 0;

@@ -61,6 +61,7 @@ if (locked) app.whenReady().then(async () => {
       case 'cancelPreload': preloadResolution?.abort(); return true;
       case 'metadata': return catalog.metadata(args.id);
       case 'search': return catalog.search(args.query, args.musicOnly !== false);
+      case 'related': return catalog.related(args.id);
       case 'radio': { const seed = await catalog.metadata(args.id); return (await catalog.search(seed.author_name + ' songs', args.musicOnly !== false)).filter(v => v.id !== args.id); }
       case 'playlist': return catalog.playlist(args.id);
       case 'spotifyPlaylist': {

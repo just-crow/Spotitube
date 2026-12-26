@@ -1,6 +1,22 @@
 import type { Playlist, PlaylistEntry } from '../types';
 import { uuid } from './format';
 
+// The existing installation is claimed once, by its first signed-in user.
+// Subsequent guests and other accounts use independent library namespaces.
+let prefix = '';
+export function selectOwner(id?: string) {
+  const key = 'spotitube-installation-owner-v1';
+  let first = localStorage.getItem(key);
+  if (!first && id) {
+    localStorage.setItem(key, id);
+    first = id;
+  }
+  prefix = !first || first === id ? '' : 'profile:' + (id || 'guest') + ':';
+}
+export function scoped(key: string) {
+  return prefix && /^(videos$|likes$|history$|recent-videos$|spotitube-(playlists|listens|added|wrapped|skips|recent-searches|autoplay|music-radio|blocked-|followed-|taste-|picks-|sync-updated))/.test(key) ? prefix + key : key;
+}
+
 export const KEYS = {
   videos: 'videos',
   likes: 'likes',
@@ -12,7 +28,7 @@ export const KEYS = {
 
 export function read<T>(key: string, fallback: T): T {
   try {
-    return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback;
+    return JSON.parse(localStorage.getItem(scoped(key)) || 'null') ?? fallback;
   } catch {
     return fallback;
   }
@@ -20,7 +36,7 @@ export function read<T>(key: string, fallback: T): T {
 
 export function write(key: string, value: unknown): void {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    localStorage.setItem(scoped(key), JSON.stringify(value));
   } catch {
     // Storage full or unavailable: keep playing, just skip persisting.
   }

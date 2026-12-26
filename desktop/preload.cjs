@@ -1,5 +1,5 @@
 const { contextBridge, ipcRenderer } = require('electron');
-const methods = new Set(['bootstrap', 'resolve', 'cancelPreload', 'metadata', 'search', 'radio', 'playlist', 'artist', 'download', 'deleteDownload', 'cancelDownload', 'retryDownload', 'checkUpdates', 'updateState', 'installUpdate']);
+const methods = new Set(['bootstrap', 'resolve', 'cancelPreload', 'metadata', 'search', 'radio', 'related', 'playlist', 'artist', 'download', 'deleteDownload', 'cancelDownload', 'retryDownload', 'checkUpdates', 'updateState', 'installUpdate']);
 methods.add('spotifyPlaylist');
 for (const method of ['lyricsModelInstalled', 'lyricsAudioDownloaded', 'lyricsTimingStatus', 'lyricsTimingRequest',
   'lyricsTimingResult', 'lyricsTimingStorage', 'deleteLyricsTimingStorage', 'cancelLyricsTiming',
