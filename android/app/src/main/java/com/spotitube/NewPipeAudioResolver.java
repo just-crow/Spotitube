@@ -299,16 +299,25 @@ final class NewPipeAudioResolver {
 
     static void invalidate(String id) { streamCache.remove(id); }
 
+    static long cacheUntil(long now, String expirySeconds) {
+        if (expirySeconds != null) {
+            try {
+                long expiry = Long.parseLong(expirySeconds);
+                if (expiry <= now / 1000) return now;
+                long secondsLeft = expiry - now / 1000;
+                if (secondsLeft <= 600) return now;
+                if (secondsLeft <= 600 + 5 * 3600) return (expiry - 600) * 1000;
+                return now + 5 * 3600_000L;
+            } catch (NumberFormatException ignored) { /* Fall back to the short cache. */ }
+        }
+        return now + 5 * 60_000L;
+    }
+
     /** googlevideo URLs carry their own expiry; trust it minus a safety margin. */
     private static void remember(String id, String url) {
-        long until = System.currentTimeMillis() + 5 * 60_000L;
-        try {
-            String expire = android.net.Uri.parse(url).getQueryParameter("expire");
-            if (expire != null) {
-                long expiresAt = Long.parseLong(expire) * 1000L - 600_000L;
-                until = Math.max(until, Math.min(expiresAt, System.currentTimeMillis() + 5 * 3600_000L));
-            }
-        } catch (Exception ignored) { /* A malformed expiry keeps the short cache. */ }
+        long now = System.currentTimeMillis();
+        long until = cacheUntil(now, android.net.Uri.parse(url).getQueryParameter("expire"));
+        if (until <= now) return;
         if (streamCache.size() > 300) streamCache.clear();
         streamCache.put(id, new CachedStream(url, until));
     }

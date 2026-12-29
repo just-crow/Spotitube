@@ -39,7 +39,6 @@ public final class MainActivity extends Activity {
     private float desiredRate = 1f;
     private volatile boolean notificationRequested;
     private volatile long startPositionMs = 0;
-    private int resolveGeneration = 0;
     private volatile long resolveStartedAt = 0;
     private volatile long lastPrepareMs = 0;
     private String cachedSourceKey = "";
@@ -62,8 +61,6 @@ public final class MainActivity extends Activity {
         cachedSource = source;
         return source;
     }
-    private final java.util.Set<String> retryIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private boolean retryInFlight;
     private final ExecutorService queuePool = Executors.newFixedThreadPool(6);
     private int repeatModeValue = 0; // 0 off, 1 all, 2 one
 
@@ -113,7 +110,6 @@ public final class MainActivity extends Activity {
 
     private volatile String snapshot = "{}";
     private int positionVersion;
-    private String error = "";
     private volatile boolean resolving;
     private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
     private String currentKey() {
@@ -139,14 +135,15 @@ public final class MainActivity extends Activity {
                 state.put("volume", boostedVolume > 100 ? boostedVolume : Math.round(100f * system / Math.max(1, max)));
                 state.put("key", currentKey());
                 state.put("positionVersion", positionVersion);
-                state.put("error", error);
-                state.put("loading", resolving || (controller != null && controller.getPlaybackState() == Player.STATE_BUFFERING));
+                boolean preparing = resolving || PlaybackService.isRecovering();
+                state.put("error", PlaybackService.playbackError());
+                state.put("loading", preparing || (controller != null && controller.getPlaybackState() == Player.STATE_BUFFERING));
                 state.put("buffered", controller == null ? 0 : controller.getBufferedPosition() / 1000.0);
-                state.put("preparing", resolving);
+                state.put("preparing", preparing);
                 state.put("transferBps", PlaybackService.estimatedBps());
                 state.put("interruptions", PlaybackService.bufferInterruptions());
                 state.put("prepareMs", lastPrepareMs);
-                state.put("nextStatus", resolving ? "preparing" : (controller != null && controller.hasNextMediaItem()) ? "prepared" : "idle");
+                state.put("nextStatus", preparing ? "preparing" : (controller != null && controller.hasNextMediaItem()) ? "prepared" : "idle");
                 state.put("source", currentSource());
                 if (!PlaybackService.formatLabel().isEmpty()) state.put("format", PlaybackService.formatLabel());
                 synchronized (queueLock) {
@@ -248,23 +245,8 @@ public final class MainActivity extends Activity {
                     @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
                         positionVersion++;
                     }
-                    @Override public void onPlayerError(androidx.media3.common.PlaybackException failure) {
-                        android.util.Log.w("SpotPlayer", "Playback error " + failure.getErrorCodeName(), failure);
-                        // IO errors (incl. ERROR_CODE_IO_BAD_HTTP_STATUS, where the
-                        // resolved googlevideo address itself was rejected with
-                        // 403/429) need a fresh address, not a prepare() retry of
-                        // the same one: re-resolve once via retryCurrent().
-                        if (failure.errorCode >= 2000 && failure.errorCode < 3000) {
-                            if (!retryInFlight) retryCurrent();
-                            resolving = true;
-                        } else {
-                            error = "Playback failed. " + failure.getErrorCodeName();
-                            resolving = false;
-                        }
-                    }
                     @Override public void onPlaybackStateChanged(int state) {
                         if (state == Player.STATE_READY) {
-                            error = "";
                             if (resolveStartedAt > 0) {
                                 lastPrepareMs = android.os.SystemClock.elapsedRealtime() - resolveStartedAt;
                                 resolveStartedAt = 0;
@@ -322,75 +304,6 @@ public final class MainActivity extends Activity {
         if (controller == null) return;
         controller.setRepeatMode(repeatModeValue == 2 ? Player.REPEAT_MODE_ONE
             : repeatModeValue == 1 ? Player.REPEAT_MODE_ALL : Player.REPEAT_MODE_OFF);
-    }
-
-    /** A stream URL can go stale mid-queue; re-resolve the current track once before giving up. */
-    private void retryCurrent() {
-        final int index;
-        final String id;
-        final String key;
-        final String title;
-        final String artist;
-        final int gen = resolveGeneration;
-        synchronized (queueLock) {
-            if (currentQueueIndex < 0 || currentQueueIndex >= queueMeta.size()) { error = "Playback failed. Tap Retry or Next song."; resolving = false; return; }
-            QueueItem item = queueMeta.get(currentQueueIndex);
-            if (!retryIds.add(item.key)) {
-                error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
-                resolving = false;
-                retryInFlight = false;
-                return;
-            }
-            retryInFlight = true;
-            resolving = true;
-            index = currentQueueIndex;
-            id = item.id;
-            key = item.key;
-            title = item.title;
-            artist = item.artist;
-        }
-        // The retry exists because the old address failed; never hand it back.
-        NewPipeAudioResolver.invalidate(id);
-        queuePool.execute(() -> {
-            MediaItem media = null;
-            try {
-                String localUri = LocalMusicStore.uriForVideo(this, id);
-                File offline = LocalMusicStore.uriForVideo(this, id) == null ? OfflineStore.fileFor(this, id) : null;
-                if (localUri != null) media = buildMediaItem(key, localUri, title, artist);
-                else if (offline != null) media = buildMediaItem(key, offline.toURI().toString(), title, artist);
-                else media = buildMediaItem(key, NewPipeAudioResolver.resolve(id), title, artist);
-            } catch (Exception failure) {
-                android.util.Log.w("SpotQueue", "Retry failed for " + id, failure);
-            }
-            MediaItem fresh = media;
-            runOnUiThread(() -> {
-                retryInFlight = false;
-                if (controller == null || gen != resolveGeneration) return;
-                synchronized (queueLock) {
-                    if (!key.equals(currentKey())) return;
-                }
-                int window;
-                synchronized (queueLock) { window = currentQueueIndex - windowFrom; }
-                if (fresh == null) {
-                    error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
-                    resolving = false;
-                    return;
-                }
-                try {
-                    if (window >= 0 && controller.getMediaItemCount() > window) {
-                        controller.replaceMediaItem(window, fresh);
-                        controller.prepare();
-                        controller.setPlayWhenReady(wantsPlayback);
-                        error = "";
-                    }
-                    resolving = false;
-                } catch (Exception failure) {
-                    android.util.Log.w("SpotQueue", "Retry swap failed", failure);
-                    error = "Playback failed. The server rejected this stream. Tap Retry or Next song.";
-                    resolving = false;
-                }
-            });
-        });
     }
 
     // Keep full entry identity in queueMeta but bound the Media3 timeline.
@@ -467,19 +380,15 @@ public final class MainActivity extends Activity {
                 } catch (Exception ignored) {}
                 if (items.isEmpty() || controller == null) return;
                 int base = Math.max(0, Math.min(items.size() - 1, startIndex));
-                resolveGeneration++;
-                retryInFlight = false;
                 synchronized (queueLock) {
                     queueMeta.clear();
                     queueMeta.addAll(items);
-                    retryIds.clear();
                     currentQueueIndex = base;
                 }
                 startPositionMs = Math.max(0, startPositionMsParam);
                 resolving = true;
                 resolveStartedAt = android.os.SystemClock.elapsedRealtime();
                 wantsPlayback = true;
-                error = "";
                 controller.stop();
                 controller.clearMediaItems();
                 updateWindow(true);
@@ -657,11 +566,7 @@ public final class MainActivity extends Activity {
                         break;
                     case "retry":
                         wantsPlayback = true;
-                        error = "";
-                        // Re-resolve with a fresh address: prepare() alone would
-                        // replay the same rejected URL (e.g. HTTP 403/429).
-                        retryIds.clear();
-                        if (!retryInFlight) retryCurrent();
+                        PlaybackService.retryCurrent(currentKey());
                         break;
                     case "seek": controller.seekTo((long)(value * 1000)); break;
                     case "rate":
@@ -669,7 +574,11 @@ public final class MainActivity extends Activity {
                         controller.setPlaybackSpeed(desiredRate);
                         break;
                     case "next":
-                        if (controller.hasNextMediaItem()) controller.seekToNextMediaItem();
+                        if (controller.hasNextMediaItem()) {
+                            boolean needsPrepare = controller.getPlaybackState() == Player.STATE_IDLE;
+                            controller.seekToNextMediaItem();
+                            if (needsPrepare) controller.prepare();
+                        }
                         break;
                     case "prev":
                         if (controller.getCurrentPosition() > 3000 || !controller.hasPreviousMediaItem()) {

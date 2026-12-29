@@ -1,10 +1,17 @@
 package com.spotitube;
 
+import android.net.Uri;
+import android.os.Handler;
+import android.util.Log;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 
@@ -12,6 +19,10 @@ import androidx.media3.session.MediaSessionService;
 public final class PlaybackService extends MediaSessionService {
     private MediaSession session;
     private static PlaybackService active;
+    private ExoPlayer player;
+    private Handler handler;
+    private final PlaybackRecovery recovery = new PlaybackRecovery();
+    private Runnable pendingRetry;
     private static volatile boolean playbackBuffering;
     private static volatile boolean playbackActive;
     static boolean isPlaybackBuffering() { return playbackBuffering; }
@@ -55,6 +66,102 @@ public final class PlaybackService extends MediaSessionService {
     private int audioSession;
     private static final int[] eqMillibels = new int[3];
 
+    private static final class StreamResolutionException extends java.io.IOException {
+        StreamResolutionException(Exception cause) { super("Could not resolve audio", cause); }
+    }
+
+    private static <T extends Throwable> T findCause(Throwable failure, Class<T> type) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) return type.cast(cause);
+        }
+        return null;
+    }
+
+    private static int httpStatus(Throwable failure) {
+        var response = findCause(failure, HttpDataSource.InvalidResponseCodeException.class);
+        return response == null ? 0 : response.responseCode;
+    }
+
+    private static boolean isNetworkFailure(PlaybackException failure) {
+        return failure.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+            || failure.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+            || hasNetworkCause(failure);
+    }
+
+    private static boolean hasNetworkCause(Throwable failure) {
+        var connection = findCause(failure, HttpDataSource.HttpDataSourceException.class);
+        return (connection != null && (connection.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                || connection.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT))
+            || findCause(failure, java.net.SocketException.class) != null
+            || findCause(failure, java.net.SocketTimeoutException.class) != null
+            || findCause(failure, java.net.UnknownHostException.class) != null;
+    }
+
+    private static String streamId(MediaItem item) {
+        if (item == null || item.localConfiguration == null) return null;
+        Uri uri = item.localConfiguration.uri;
+        return "spotitube-stream".equals(uri.getScheme()) ? uri.getHost() : null;
+    }
+
+    static boolean isRecovering() { return active != null && active.pendingRetry != null; }
+
+    static String playbackError() {
+        if (active == null || isRecovering()) return "";
+        PlaybackException failure = active.player.getPlayerError();
+        if (failure == null) return "";
+        int status = httpStatus(failure);
+        String reason;
+        if (status == 429) return "Playback failed. The audio server is rate limiting requests. Try again later or tap Next song.";
+        if (isNetworkFailure(failure)) reason = "The network connection was interrupted.";
+        else if (status != 0) reason = "The audio server returned HTTP " + status + ".";
+        else if (findCause(failure, StreamResolutionException.class) != null) reason = "Could not find an audio stream.";
+        else if (failure.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+                || failure.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION) reason = "The audio file could not be opened.";
+        else reason = "The audio could not be played.";
+        return "Playback failed. " + reason + " Tap Retry or Next song.";
+    }
+
+    static void retryCurrent(String expectedKey) {
+        PlaybackService service = active;
+        if (service == null) return;
+        MediaItem item = service.player.getCurrentMediaItem();
+        if (item == null || !item.mediaId.equals(expectedKey)) return;
+        service.cancelRetry();
+        service.recovery.reset();
+        service.prepareAgain(streamId(item));
+        service.player.play();
+    }
+
+    private void prepareAgain(String refreshId) {
+        if (refreshId != null) NewPipeAudioResolver.invalidate(refreshId);
+        // The queue keeps its resolver URI, so prepare reopens the source at the current position.
+        player.prepare();
+    }
+
+    private void cancelRetry() {
+        if (pendingRetry == null) return;
+        handler.removeCallbacks(pendingRetry);
+        pendingRetry = null;
+    }
+
+    private void scheduleRecovery(PlaybackException failure) {
+        cancelRetry();
+        int status = httpStatus(failure);
+        Log.w("SpotPlayer", "Playback error " + failure.getErrorCodeName()
+            + (status == 0 ? "" : " (HTTP " + status + ")"));
+        if (!player.getPlayWhenReady()) return;
+        MediaItem item = player.getCurrentMediaItem();
+        String id = streamId(item);
+        long delay = recovery.nextDelayMs(status, id != null, isNetworkFailure(failure));
+        if (delay < 0) return;
+        pendingRetry = () -> {
+            pendingRetry = null;
+            if (active == this && player.getPlayerError() == failure && player.getPlayWhenReady()
+                    && java.util.Objects.equals(item, player.getCurrentMediaItem())) prepareAgain(status == 403 ? id : null);
+        };
+        handler.postDelayed(pendingRetry, delay);
+    }
+
     /** Routes PCM through the AutoLeveler (about -17 dBFS, fast-down/slow-up). */
     private static final class NormalizingRenderersFactory extends androidx.media3.exoplayer.DefaultRenderersFactory {
         NormalizingRenderersFactory(android.content.Context context) {
@@ -95,7 +202,7 @@ public final class PlaybackService extends MediaSessionService {
         AdaptiveLoadControl loadControl = new AdaptiveLoadControl(bufferPolicy);
         androidx.media3.exoplayer.upstream.DefaultBandwidthMeter bandwidthMeter =
             new androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(this).build();
-        ExoPlayer player = new ExoPlayer.Builder(this, new NormalizingRenderersFactory(this))
+        player = new ExoPlayer.Builder(this, new NormalizingRenderersFactory(this))
             .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(new androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
@@ -121,15 +228,22 @@ public final class PlaybackService extends MediaSessionService {
                         try {
                             return spec.withUri(android.net.Uri.parse(NewPipeAudioResolver.resolve(id)));
                         } catch (Exception failure) {
-                            throw new java.io.IOException("Could not resolve audio", failure);
+                            throw new StreamResolutionException(failure);
                         }
-                    })))
+                    })).setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy() {
+                        @Override public long getRetryDelayMsFor(LoadErrorInfo info) {
+                            int status = httpStatus(info.exception);
+                            // Leave network recovery to the service so both layers cannot retry the same failure.
+                            if (status != 0 || hasNetworkCause(info.exception)) return C.TIME_UNSET;
+                            return super.getRetryDelayMsFor(info);
+                        }
+                    }))
             .build();
         player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true);
         player.setHandleAudioBecomingNoisy(true);
         player.setWakeMode(C.WAKE_MODE_NETWORK);
         active = this;
-        android.os.Handler handler = new android.os.Handler(player.getApplicationLooper());
+        handler = new Handler(player.getApplicationLooper());
         ExoPlayer.PreloadConfiguration nextTrack = new ExoPlayer.PreloadConfiguration(15_000_000);
         Runnable updatePreloading = new Runnable() {
             @Override public void run() {
@@ -179,26 +293,20 @@ public final class PlaybackService extends MediaSessionService {
         };
         handler.post(updatePreloading);
         player.addListener(new androidx.media3.common.Player.Listener() {
-            private int attempts;
-
-            @Override public void onMediaItemTransition(androidx.media3.common.MediaItem item, int reason) {
-                attempts = 0;
+            @Override public void onMediaItemTransition(MediaItem item, int reason) {
+                cancelRetry();
+                recovery.reset();
             }
 
-            @Override public void onPlayerError(androidx.media3.common.PlaybackException failure) {
-                // A rejected stream address (403/429) will reject again: MainActivity
-                // re-resolves a fresh one instead. Only transient IO errors retry here.
-                if (failure.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) return;
-                if (attempts >= 3 || failure.errorCode < 2000 || failure.errorCode >= 3000) return;
-                long delay = new long[] { 1000, 3000, 8000 }[attempts++];
-                handler.postDelayed(() -> {
-                    if (active == PlaybackService.this && player.getPlayerError() == failure
-                        && player.getPlayWhenReady()) player.prepare();
-                }, delay);
+            @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                if (!playWhenReady) cancelRetry();
             }
+
+            @Override public void onPlayerError(PlaybackException failure) { scheduleRecovery(failure); }
 
             private int lastPlaybackState = androidx.media3.common.Player.STATE_IDLE;
             @Override public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_READY) recovery.reset();
                 if (state == androidx.media3.common.Player.STATE_BUFFERING
                         && lastPlaybackState == androidx.media3.common.Player.STATE_READY
                         && player.getPlayWhenReady()) {
@@ -294,6 +402,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         playbackBuffering = false;
         playbackActive = false;
         active = null;
