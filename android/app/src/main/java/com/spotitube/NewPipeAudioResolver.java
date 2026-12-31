@@ -290,14 +290,31 @@ final class NewPipeAudioResolver {
 
     /** Resolved audio addresses, kept until shortly before YouTube expires them. */
     private static final java.util.Map<String, CachedStream> streamCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Object[] resolveLocks = new Object[32];
+    static { java.util.Arrays.setAll(resolveLocks, i -> new Object()); }
 
     private static final class CachedStream {
         final String url;
         final long until;
-        CachedStream(String url, long until) { this.url = url; this.until = until; }
+        final long resolvedAt;
+        CachedStream(String url, long until, long resolvedAt) {
+            this.url = url;
+            this.until = until;
+            this.resolvedAt = resolvedAt;
+        }
     }
 
     static void invalidate(String id) { streamCache.remove(id); }
+
+    static Long streamAge(String id, String url) {
+        CachedStream cached = streamCache.get(id);
+        return cached != null && cached.url.equals(url)
+            ? Math.max(0L, System.currentTimeMillis() - cached.resolvedAt) : null;
+    }
+
+    static void invalidateRejected(String id, String url) {
+        streamCache.computeIfPresent(id, (key, entry) -> entry.url.equals(url) ? null : entry);
+    }
 
     static long cacheUntil(long now, String expirySeconds) {
         if (expirySeconds != null) {
@@ -319,12 +336,18 @@ final class NewPipeAudioResolver {
         long until = cacheUntil(now, android.net.Uri.parse(url).getQueryParameter("expire"));
         if (until <= now) return;
         if (streamCache.size() > 300) streamCache.clear();
-        streamCache.put(id, new CachedStream(url, until));
+        streamCache.put(id, new CachedStream(url, until, now));
     }
 
     static String resolve(String id) throws Exception {
-        CachedStream cached = streamCache.get(id);
-        if (cached != null && cached.until > System.currentTimeMillis()) return cached.url;
+        synchronized (resolveLocks[Math.floorMod(id.hashCode(), resolveLocks.length)]) {
+            CachedStream cached = streamCache.get(id);
+            if (cached != null && cached.until > System.currentTimeMillis()) return cached.url;
+            return extract(id);
+        }
+    }
+
+    private static String extract(String id) throws Exception {
         StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=" + id);
         AudioStream best = null;
         for (AudioStream stream : info.getAudioStreams()) {

@@ -63,6 +63,21 @@ const iosBridge: { postMessage(message: IosMessage): void } | undefined =
 
 export const isDesktop = Boolean(desktopAPI);
 export const isAndroidNative = Boolean(androidBridge) && !isDesktop;
+
+export function androidPlaybackReporting() {
+  if (!isAndroidNative) return undefined;
+  const bridge = androidBridge as AndroidBridge & {
+    configurePlaybackReports?: (enabled: boolean) => void;
+    pendingPlaybackReports?: () => string;
+    acknowledgePlaybackReport?: (id: string) => void;
+  };
+  if (!bridge.configurePlaybackReports || !bridge.pendingPlaybackReports || !bridge.acknowledgePlaybackReport) return;
+  return {
+    configure: (enabled: boolean) => bridge.configurePlaybackReports!(enabled),
+    pending: (): string => bridge.pendingPlaybackReports!(),
+    acknowledge: (id: string) => bridge.acknowledgePlaybackReport!(id),
+  };
+}
 export const isIOS = Boolean(iosBridge);
 export const isNative = Boolean(androidBridge) || isIOS;
 export const canImportSpotify = isDesktop || Boolean(androidBridge?.spotifyPlaylist) || (!isNative && import.meta.env.DEV);

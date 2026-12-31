@@ -342,6 +342,18 @@ public final class MainActivity extends Activity {
     }
 
     private final class Bridge {
+        @JavascriptInterface public void configurePlaybackReports(boolean enabled) {
+            PlaybackReports.configure(MainActivity.this, enabled);
+        }
+
+        @JavascriptInterface public String pendingPlaybackReports() {
+            return PlaybackReports.pending(MainActivity.this);
+        }
+
+        @JavascriptInterface public void acknowledgePlaybackReport(String id) {
+            PlaybackReports.acknowledge(MainActivity.this, id);
+        }
+
         @JavascriptInterface public void updateQueue(String json, String current) {
             java.util.List<QueueItem> items = new java.util.ArrayList<>();
             int found = -1;

@@ -37,6 +37,7 @@ import {
 import type { ArtistEvent, ArtistInfo, DownloadEvent, OfflineItem, RadioEvent, SearchEvent } from './lib/platform';
 import type { Session } from '@supabase/supabase-js';
 import { currentSession, pullState, pushState, sendPasswordReset, signIn, signOut, signUp, updatePassword, rememberStamp, supabase, type ResumePosition } from './lib/supabase';
+import { stopPlaybackReporting, usePlaybackReporting } from './lib/playback/playback-reporting';
 import { buildDailyMix, channelKeyOf, decodeSharePlaylist, encodeSharePlaylist, isSkip, SKIP_EXCLUDE_THRESHOLD, tasteWeight, toggleFollowedArtist, trackShareUrl, weightedShuffle, type FollowedArtist } from './lib/discovery';
 import { mergeSyncState } from './lib/sync-merge';
 import { useLyrics } from './hooks/useLyrics';
@@ -733,6 +734,7 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
   const [syncEmail, setSyncEmail] = useState('');
   const [syncPassword, setSyncPassword] = useState('');
   const [syncSession, setSyncSession] = useState<Session | null>(null);
+  const playbackReporting = usePlaybackReporting(syncSession?.user.id);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncStatus, setSyncStatus] = useState('');
   const [syncMessage, setSyncMessage] = useState('');
@@ -757,10 +759,14 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
 
   useEffect(() => {
     let active = true;
-    currentSession().then((session) => active && setSyncSession(session));
+    currentSession().then((session) => {
+      if (!active) return;
+      setSyncSession(session);
+    });
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
       if (!active) return;
       setSyncSession(session);
+      if (event === 'SIGNED_OUT') stopPlaybackReporting();
       if (event === 'PASSWORD_RECOVERY') setRecovery(true);
     });
     return () => {
@@ -3284,7 +3290,13 @@ export default function App({account,recoveryLink}:{account:string;recoveryLink:
                   <div className="setting-row"><span>Estimated transfer speed<small>{nativeDiag?.transferBps ? `${(nativeDiag.transferBps / 125000).toFixed(1)} Mbps` : '—'}</small></span></div>
                   <div className="setting-row"><span>Upcoming track<small>{nativeDiag?.nextStatus || 'idle'}</small></span></div>
                   <div className="setting-row"><span>Buffering interruptions<small>{nativeDiag?.interruptions ?? 0}</small></span></div>
-                  <p className="settings-empty">Diagnostics stay on this device and never include signed stream addresses.</p>
+                  {isAndroidNative && (
+                    <label className="setting-row">
+                      <span>Automatically send error reports<small>Shares technical playback errors while signed in. Song details and stream addresses stay on this device.</small></span>
+                      <input type="checkbox" checked={playbackReporting.enabled}
+                        onChange={(event) => playbackReporting.setEnabled(event.target.checked)} />
+                    </label>
+                  )}
                 </section>
               )}
 

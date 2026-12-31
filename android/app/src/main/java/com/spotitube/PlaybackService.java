@@ -23,6 +23,9 @@ public final class PlaybackService extends MediaSessionService {
     private Handler handler;
     private final PlaybackRecovery recovery = new PlaybackRecovery();
     private Runnable pendingRetry;
+    private record PlaybackIncident(int errorCode, int status, String stage, String connection,
+            Long age, long occurredAt) {}
+    private PlaybackIncident incident;
     private static volatile boolean playbackBuffering;
     private static volatile boolean playbackActive;
     static boolean isPlaybackBuffering() { return playbackBuffering; }
@@ -127,6 +130,7 @@ public final class PlaybackService extends MediaSessionService {
         MediaItem item = service.player.getCurrentMediaItem();
         if (item == null || !item.mediaId.equals(expectedKey)) return;
         service.cancelRetry();
+        service.finishIncident("cancelled");
         service.recovery.reset();
         service.prepareAgain(streamId(item));
         service.player.play();
@@ -149,17 +153,41 @@ public final class PlaybackService extends MediaSessionService {
         int status = httpStatus(failure);
         Log.w("SpotPlayer", "Playback error " + failure.getErrorCodeName()
             + (status == 0 ? "" : " (HTTP " + status + ")"));
-        if (!player.getPlayWhenReady()) return;
         MediaItem item = player.getCurrentMediaItem();
         String id = streamId(item);
-        long delay = recovery.nextDelayMs(status, id != null, isNetworkFailure(failure));
-        if (delay < 0) return;
+        var response = findCause(failure, HttpDataSource.InvalidResponseCodeException.class);
+        String url = response == null ? null : response.dataSpec.uri.toString();
+        Long age = id == null || url == null ? null : NewPipeAudioResolver.streamAge(id, url);
+        if (incident == null || (status != 0 && incident.status() == 0)) {
+            String stage = findCause(failure, StreamResolutionException.class) != null ? "resolve"
+                : status != 0 ? "http" : "playback";
+            boolean[] network = networkState();
+            String connection = !network[0] ? "offline" : network[1] ? "cellular" : "other";
+            incident = new PlaybackIncident(failure.errorCode, status, stage, connection, age,
+                System.currentTimeMillis());
+        }
+        var retry = player.getPlayWhenReady()
+            ? recovery.next(status, id != null, age, isNetworkFailure(failure)) : null;
+        if (retry == null) {
+            finishIncident("failed");
+            return;
+        }
         pendingRetry = () -> {
             pendingRetry = null;
             if (active == this && player.getPlayerError() == failure && player.getPlayWhenReady()
-                    && java.util.Objects.equals(item, player.getCurrentMediaItem())) prepareAgain(status == 403 ? id : null);
+                    && java.util.Objects.equals(item, player.getCurrentMediaItem())) {
+                if (retry.refresh() && url != null) NewPipeAudioResolver.invalidateRejected(id, url);
+                prepareAgain(null);
+            } else finishIncident("cancelled");
         };
-        handler.postDelayed(pendingRetry, delay);
+        handler.postDelayed(pendingRetry, retry.delayMs());
+    }
+
+    private void finishIncident(String outcome) {
+        if (incident == null) return;
+        PlaybackReports.add(this, incident.errorCode(), incident.status(), incident.stage(),
+            incident.connection(), incident.age(), recovery.retries(), outcome, incident.occurredAt());
+        incident = null;
     }
 
     /** Routes PCM through the AutoLeveler (about -17 dBFS, fast-down/slow-up). */
@@ -188,6 +216,7 @@ public final class PlaybackService extends MediaSessionService {
             return new boolean[] {true, metered};
         } catch (Exception ignored) { return new boolean[] {true, false}; }
     }
+
 
     @Override public void onCreate() {
         super.onCreate();
@@ -295,18 +324,25 @@ public final class PlaybackService extends MediaSessionService {
         player.addListener(new androidx.media3.common.Player.Listener() {
             @Override public void onMediaItemTransition(MediaItem item, int reason) {
                 cancelRetry();
+                finishIncident("cancelled");
                 recovery.reset();
             }
 
             @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
-                if (!playWhenReady) cancelRetry();
+                if (!playWhenReady && pendingRetry != null) {
+                    cancelRetry();
+                    finishIncident("cancelled");
+                }
             }
 
             @Override public void onPlayerError(PlaybackException failure) { scheduleRecovery(failure); }
 
             private int lastPlaybackState = androidx.media3.common.Player.STATE_IDLE;
             @Override public void onPlaybackStateChanged(int state) {
-                if (state == Player.STATE_READY) recovery.reset();
+                if (state == Player.STATE_READY) {
+                    finishIncident("recovered");
+                    recovery.reset();
+                }
                 if (state == androidx.media3.common.Player.STATE_BUFFERING
                         && lastPlaybackState == androidx.media3.common.Player.STATE_READY
                         && player.getPlayWhenReady()) {
@@ -402,6 +438,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
+        finishIncident("cancelled");
         handler.removeCallbacksAndMessages(null);
         playbackBuffering = false;
         playbackActive = false;

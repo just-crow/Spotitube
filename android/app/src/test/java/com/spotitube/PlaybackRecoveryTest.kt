@@ -18,22 +18,31 @@ class PlaybackRecoveryTest {
 
     @Test fun online403RefreshesOncePerPlaybackAttempt() {
         val recovery = PlaybackRecovery()
-        assertEquals(-1L, recovery.nextDelayMs(403, false, false))
-        assertEquals(0L, recovery.nextDelayMs(403, true, false))
-        assertEquals(-1L, recovery.nextDelayMs(403, true, false))
+        assertEquals(null, recovery.next(403, false, null, false))
+        assertEquals(PlaybackRecovery.Retry(400, false), recovery.next(403, true, 100L, false))
+        assertEquals(PlaybackRecovery.Retry(0, true), recovery.next(403, true, 700L, false))
+        assertEquals(null, recovery.next(403, true, 100L, false))
         recovery.reset()
-        assertEquals(0L, recovery.nextDelayMs(403, true, false))
+        assertEquals(PlaybackRecovery.Retry(0, true), recovery.next(403, true, 10000L, false))
+    }
+
+    @Test fun missingOrExpiredOnlineSourceRefreshesOnce() {
+        for (status in listOf(404, 410)) {
+            val recovery = PlaybackRecovery()
+            assertEquals(null, recovery.next(status, false, null, false))
+            assertEquals(PlaybackRecovery.Retry(0, true), recovery.next(status, true, null, false))
+            assertEquals(null, recovery.next(status, true, null, false))
+        }
     }
 
     @Test fun rateLimitStopsAndTransientFailuresBackOff() {
         val recovery = PlaybackRecovery()
-        assertEquals(-1L, recovery.nextDelayMs(429, true, true))
-        assertEquals(1000L, recovery.nextDelayMs(0, true, true))
-        assertEquals(3000L, recovery.nextDelayMs(503, true, false))
-        assertEquals(8000L, recovery.nextDelayMs(408, true, false))
-        assertEquals(-1L, recovery.nextDelayMs(0, true, true))
+        assertEquals(null, recovery.next(429, true, null, true))
+        assertEquals(PlaybackRecovery.Retry(1000, false), recovery.next(0, true, null, true))
+        assertEquals(PlaybackRecovery.Retry(3000, false), recovery.next(503, true, null, false))
+        assertEquals(PlaybackRecovery.Retry(8000, false), recovery.next(408, true, null, false))
+        assertEquals(null, recovery.next(0, true, null, true))
         recovery.reset()
-        assertEquals(-1L, recovery.nextDelayMs(404, true, false))
-        assertEquals(1000L, recovery.nextDelayMs(0, true, true))
+        assertEquals(PlaybackRecovery.Retry(1000, false), recovery.next(0, true, null, true))
     }
 }
